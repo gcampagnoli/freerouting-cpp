@@ -31,6 +31,12 @@
 using namespace freerouting;
 using Log = freerouting::logger::FRLogger;
 
+#ifdef FREEROUTING_MIMALLOC
+namespace freerouting {
+const char* allocatorName();  // apps/mimalloc_override.cpp
+}
+#endif
+
 namespace {
 
 void printUsage() {
@@ -108,6 +114,11 @@ int main(int argc, char** argv) {
 
   try {
     auto start = std::chrono::steady_clock::now();
+#ifdef FREEROUTING_MIMALLOC
+    Log::info(std::string("Memory allocator: ") + freerouting::allocatorName() + ".");
+#else
+    Log::info("Memory allocator: system default.");
+#endif
     std::string designBytes = readFile(designPath);
     std::string designName = std::filesystem::path(designPath).filename().string();
 

@@ -11,6 +11,7 @@ include(GNUInstallDirs)
 option(FREEROUTING_BUILD_CLI "Build the command line router" ON)
 option(FREEROUTING_BUILD_GUI "Build the gtkmm 4 GUI" OFF)
 option(FREEROUTING_BUILD_TESTS "Build the unit tests" ON)
+option(FREEROUTING_USE_MIMALLOC "Allocate with mimalloc (faster for the many small geometry objects)" OFF)
 
 # Boost: multiprecision (BigInteger replacement) and geometry are header-only.
 if(POLICY CMP0167)
@@ -31,9 +32,43 @@ add_library(freerouting_core STATIC ${FREEROUTING_CORE_SOURCES})
 target_include_directories(freerouting_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(freerouting_core PUBLIC Boost::headers Threads::Threads)
 
+# mimalloc: the router allocates huge numbers of small, short-lived objects (shared_ptr geometry),
+# which the JVM allocates almost for free. Each executable compiles apps/mimalloc_override.cpp,
+# which replaces operator new/delete with mimalloc (all platforms); on Linux the shared library
+# also replaces malloc/free. The override file references mimalloc, so linkers with --as-needed
+# keep the library.
+if(FREEROUTING_USE_MIMALLOC)
+  # No version in find_package: mimalloc's version file accepts only its own major version.
+  find_package(mimalloc REQUIRED)
+  if(mimalloc_VERSION VERSION_LESS 2.0)
+    message(FATAL_ERROR "mimalloc >= 2.0 required, found ${mimalloc_VERSION}")
+  endif()
+  if(TARGET mimalloc)
+    set(FREEROUTING_MIMALLOC_TARGET mimalloc)
+  else()
+    set(FREEROUTING_MIMALLOC_TARGET mimalloc-static)
+  endif()
+  message(STATUS "Allocator: mimalloc ${mimalloc_VERSION} (${FREEROUTING_MIMALLOC_TARGET})")
+endif()
+
+function(freerouting_use_allocator target)
+  if(FREEROUTING_USE_MIMALLOC)
+    target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/mimalloc_override.cpp)
+    target_link_libraries(${target} PRIVATE ${FREEROUTING_MIMALLOC_TARGET})
+    target_compile_definitions(${target} PRIVATE FREEROUTING_MIMALLOC)
+    if(MINGW)
+      # Windows DLLs do not see the operator new/delete of the executable: the shared
+      # libstdc++-6.dll would allocate with the C runtime heap memory that the executable then
+      # frees with mimalloc (heap corruption). Link libstdc++ into the executable instead.
+      target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+  endif()
+endfunction()
+
 if(FREEROUTING_BUILD_CLI)
   add_executable(freerouting_cli ${CMAKE_CURRENT_SOURCE_DIR}/apps/freerouting_cli.cpp)
   target_link_libraries(freerouting_cli PRIVATE freerouting_core)
+  freerouting_use_allocator(freerouting_cli)
   install(TARGETS freerouting_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
@@ -42,6 +77,7 @@ if(FREEROUTING_BUILD_GUI)
   pkg_check_modules(GTKMM REQUIRED IMPORTED_TARGET gtkmm-4.0>=4.10)
   add_executable(freerouting_gui ${CMAKE_CURRENT_SOURCE_DIR}/apps/freerouting_gui.cpp)
   target_link_libraries(freerouting_gui PRIVATE freerouting_core PkgConfig::GTKMM)
+  freerouting_use_allocator(freerouting_gui)
   if(WIN32)
     set_target_properties(freerouting_gui PROPERTIES WIN32_EXECUTABLE ON)
   endif()
@@ -58,6 +94,7 @@ if(FREEROUTING_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
   add_executable(freerouting_tests ${FREEROUTING_TEST_SOURCES})
   target_link_libraries(freerouting_tests PRIVATE freerouting_core)
+  freerouting_use_allocator(freerouting_tests)
   # Directory with fixtures/ and examples/ laid out as in the Java Freerouting repository.
   # tests/data holds the designs the tests use; point it to a Freerouting checkout to run the
   # opt-in FREEROUTING_ALL_FIXTURES test over every fixture.

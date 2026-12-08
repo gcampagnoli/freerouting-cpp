@@ -22,6 +22,7 @@ generator=
 enable_cli=ON
 enable_gui=OFF
 enable_tests=OFF
+enable_mimalloc=OFF
 verbose=OFF
 extra_cmake_args=
 
@@ -42,6 +43,8 @@ Features:
   --disable-cli           do not build the command line router [build it]
   --enable-tests          build the unit tests, run them with 'make check' [no]
   --disable-tests         do not build the unit tests
+  --enable-mimalloc       allocate with mimalloc (faster routing; needs mimalloc >= 2.0) [no]
+  --disable-mimalloc      use the system allocator
 
 Build:
   --build-type=TYPE       CMake build type: Release, Debug, RelWithDebInfo, MinSizeRel [Release]
@@ -95,6 +98,8 @@ for arg in "$@"; do
     --disable-cli|--enable-cli=no) enable_cli=OFF ;;
     --enable-tests|--enable-tests=yes) enable_tests=ON ;;
     --disable-tests|--enable-tests=no) enable_tests=OFF ;;
+    --enable-mimalloc|--enable-mimalloc=yes) enable_mimalloc=ON ;;
+    --disable-mimalloc|--enable-mimalloc=no) enable_mimalloc=OFF ;;
     --enable-verbose-build) verbose=ON ;;
     --disable-verbose-build) verbose=OFF ;;
     --cmake-arg=*) extra_cmake_args="$extra_cmake_args $(shquote "$optarg")" ;;
@@ -182,7 +187,8 @@ set -- \
   "-DCMAKE_VERBOSE_MAKEFILE=$verbose" \
   "-DFREEROUTING_BUILD_CLI=$enable_cli" \
   "-DFREEROUTING_BUILD_GUI=$enable_gui" \
-  "-DFREEROUTING_BUILD_TESTS=$enable_tests"
+  "-DFREEROUTING_BUILD_TESTS=$enable_tests" \
+  "-DFREEROUTING_USE_MIMALLOC=$enable_mimalloc"
 [ -z "$CXX" ] || set -- "$@" "-DCMAKE_CXX_COMPILER=$CXX"
 [ -z "$CXXFLAGS$CPPFLAGS" ] || set -- "$@" "-DCMAKE_CXX_FLAGS=$CPPFLAGS $CXXFLAGS"
 [ -z "$LDFLAGS" ] || set -- "$@" "-DCMAKE_EXE_LINKER_FLAGS=$LDFLAGS"
@@ -236,6 +242,7 @@ freerouting-cpp configured:
   command line:    $enable_cli
   GUI (gtkmm 4):   $enable_gui
   unit tests:      $enable_tests
+  mimalloc:        $enable_mimalloc
 
 Now run 'make', then 'make install' (DESTDIR is honoured).
 EOF
