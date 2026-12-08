@@ -26,6 +26,8 @@ namespace freerouting::autoroute::drill {
 /// A rectangular page of the board containing the drills (layer change locations) of the page.
 class DrillPage final : public expansion::ExpandableObject {
  public:
+  DrillPage* asDrillPage() override { return this; }
+  const DrillPage* asDrillPage() const override { return this; }
   DrillPage(geometry::planar::IntBoxPtr shape, board::facade::RoutingBoard* board);
 
   const geometry::planar::IntBoxPtr shape;

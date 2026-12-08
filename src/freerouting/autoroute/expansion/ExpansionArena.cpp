@@ -29,7 +29,7 @@ void ExpansionArena::Marker::drain() {
       for (const ExpansionDoorPtr& door : room->getDoors()) {
         markObject(door.get());
       }
-      if (auto* completeRoom = dynamic_cast<CompleteExpansionRoom*>(room)) {
+      if (auto* completeRoom = fastCast<CompleteExpansionRoom>(room)) {
         for (const TargetItemExpansionDoorPtr& door : completeRoom->getTargetDoors()) {
           markObject(door.get());
         }

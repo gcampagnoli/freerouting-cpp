@@ -18,6 +18,8 @@ namespace freerouting::autoroute::expansion {
 /// Expansion room for an item of the board (the tree shape with index indexInItem).
 class ObstacleExpansionRoom final : public CompleteExpansionRoom {
  public:
+  ObstacleExpansionRoom* asObstacleExpansionRoom() override { return this; }
+  const ObstacleExpansionRoom* asObstacleExpansionRoom() const override { return this; }
   ObstacleExpansionRoom(board::model::items::Item* item, int indexInItem,
                         board::searchtree::ShapeSearchTree& shapeTree);
 

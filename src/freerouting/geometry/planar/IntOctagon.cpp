@@ -342,42 +342,13 @@ bool IntOctagon::isContainedIn(const IntOctagon& other) const {
 bool IntOctagon::intersects(const Shape& other) const { return other.intersects(*this); }
 
 bool IntOctagon::intersects(const IntBox& other) const {
-  return intersects(*other.toIntOctagon());
-}
-
-bool IntOctagon::intersects(const IntOctagon& other) const {
-  int isLx = std::max(other.leftX, this->leftX);
-  int isRx = std::min(other.rightX, this->rightX);
-  if (isLx > isRx) return false;
-  int isLy = std::max(other.bottomY, this->bottomY);
-  int isUy = std::min(other.topY, this->topY);
-  if (isLy > isUy) return false;
-  int isLlx = std::max(other.lowerLeftDiagonalX, this->lowerLeftDiagonalX);
-  int isUrx = std::min(other.upperRightDiagonalX, this->upperRightDiagonalX);
-  if (isLlx > isUrx) return false;
-  int isUlx = std::max(other.upperLeftDiagonalX, this->upperLeftDiagonalX);
-  int isLrx = std::min(other.lowerRightDiagonalX, this->lowerRightDiagonalX);
-  return isUlx <= isLrx;
+  // Port only: same test as intersects(*other.toIntOctagon()) without allocating the octagon.
+  return bounds().intersects(OctagonBounds::ofBox(other.ll->x, other.ll->y, other.ur->x, other.ur->y));
 }
 
 bool IntOctagon::intersects(const Simplex& other) const { return other.intersects(*this); }
 
 bool IntOctagon::intersects(const Circle& other) const { return other.intersects(*this); }
-
-bool IntOctagon::overlaps(const IntOctagon& other) const {
-  int isLx = std::max(other.leftX, this->leftX);
-  int isRx = std::min(other.rightX, this->rightX);
-  if (isLx >= isRx) return false;
-  int isLy = std::max(other.bottomY, this->bottomY);
-  int isUy = std::min(other.topY, this->topY);
-  if (isLy >= isUy) return false;
-  int isLlx = std::max(other.lowerLeftDiagonalX, this->lowerLeftDiagonalX);
-  int isUrx = std::min(other.upperRightDiagonalX, this->upperRightDiagonalX);
-  if (isLlx >= isUrx) return false;
-  int isUlx = std::max(other.upperLeftDiagonalX, this->upperLeftDiagonalX);
-  int isLrx = std::min(other.lowerRightDiagonalX, this->lowerRightDiagonalX);
-  return isUlx < isLrx;
-}
 
 int IntOctagon::leftXValue(int y) const {
   int result = std::max(leftX, upperLeftDiagonalX + y);

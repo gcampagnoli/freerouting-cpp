@@ -14,6 +14,8 @@ namespace freerouting::autoroute::expansion {
 /// An ExpansionDoor is a common edge between two ExpansionRooms.
 class ExpansionDoor final : public ExpandableObject {
  public:
+  ExpansionDoor* asExpansionDoor() override { return this; }
+  const ExpansionDoor* asExpansionDoor() const override { return this; }
   /// Creates a door and registers it in the ExpansionArena.
   static ExpansionDoorPtr create(ExpansionRoomPtr firstRoom, ExpansionRoomPtr secondRoom,
                                  int dimension);

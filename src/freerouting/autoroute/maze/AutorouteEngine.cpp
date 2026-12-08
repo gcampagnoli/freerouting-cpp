@@ -436,17 +436,21 @@ void AutorouteEngine::completeNeighbourRooms(CompleteExpansionRoom& room) {
   // Java iterates room.getDoors() and restarts the iterator after completing a neighbour.
   size_t index = 0;
   while (index < room.getDoors().size()) {
-    ExpansionDoorPtr currentDoor = room.getDoors()[index];
+    // Port only: no shared_ptr copy per scanned door; the door is kept alive below only where the
+    // neighbour's doors are recalculated.
+    ExpansionDoor* currentDoor = room.getDoors()[index].get();
     ++index;
     ExpansionRoom* neighbourRoom = currentDoor->otherRoom(static_cast<const ExpansionRoom*>(&room));
     if (neighbourRoom == nullptr) {
       continue;
     }
-    if (auto* freeRoom = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(neighbourRoom)) {
-      completeExpansionRoom(std::dynamic_pointer_cast<IncompleteFreeSpaceExpansionRoom>(freeRoom->shared_from_this()));
+    if (auto* freeRoom = fastCast<IncompleteFreeSpaceExpansionRoom>(neighbourRoom)) {
+      // Aliasing constructor: same owner as shared_from_this, no RTTI cast (virtual base).
+      completeExpansionRoom(IncompleteFreeSpaceExpansionRoomPtr(freeRoom->shared_from_this(), freeRoom));
       index = 0;
-    } else if (auto* obstacleNeighbourRoom = dynamic_cast<ObstacleExpansionRoom*>(neighbourRoom)) {
+    } else if (auto* obstacleNeighbourRoom = fastCast<ObstacleExpansionRoom>(neighbourRoom)) {
       if (!obstacleNeighbourRoom->allDoorsCalculated()) {
+        ExpansionDoorPtr keepDoorAlive = room.getDoors()[index - 1];
         calculateDoors(*obstacleNeighbourRoom);
         obstacleNeighbourRoom->setDoorsCalculated(true);
       }
@@ -465,7 +469,7 @@ void AutorouteEngine::removeAllDoors(ExpansionRoom& room) {
       continue;
     }
     otherRoom->removeDoor(currentDoor.get());
-    if (auto* freeRoom = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(otherRoom)) {
+    if (auto* freeRoom = fastCast<IncompleteFreeSpaceExpansionRoom>(otherRoom)) {
       removeIncompleteExpansionRoom(freeRoom);
     }
   }

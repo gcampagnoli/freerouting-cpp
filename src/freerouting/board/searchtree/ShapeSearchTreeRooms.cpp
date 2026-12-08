@@ -347,8 +347,9 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
   IncompleteRooms result;
   result.push_back(newRoom(startShape, roomLayer, shapeToBeContained));
   // Port only: IntOctagon bounds are intersected directly (same result as the virtual call).
-  auto nodeIntersects = [&boundingShape](const TreeNode* node) {
-    return node->boundingOctagon != nullptr ? node->boundingOctagon->intersects(*boundingShape)
+  planar::OctagonBounds boundingBounds = boundingShape->bounds();
+  auto nodeIntersects = [&boundingShape, &boundingBounds](const TreeNode* node) {
+    return node->boundingOctagon != nullptr ? node->octagonBounds.intersects(boundingBounds)
                                             : node->boundingShape->intersects(*boundingShape);
   };
   std::vector<TreeNode*> stack;
@@ -379,8 +380,8 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
               : treeShape->boundingOctagon();
       bool overlapsAny = false;
       for (const IncompleteRoomPtr& roomPiece : result) {
-        auto pieceShape = std::static_pointer_cast<const planar::IntOctagon>(roomPiece->getShape());
-        if (pieceShape->overlaps(*currentObjectShape)) {
+        const auto& pieceShape = static_cast<const planar::IntOctagon&>(*roomPiece->shapeRef());
+        if (pieceShape.overlaps(*currentObjectShape)) {
           overlapsAny = true;
           break;
         }
@@ -392,15 +393,15 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
       planar::IntOctagonPtr newBoundingShape = planar::IntOctagon::EMPTY();
       bool hadRoomsBeforeObstacle = !result.empty();
       for (const IncompleteRoomPtr& currentRoom : result) {
-        auto currentShape = std::static_pointer_cast<const planar::IntOctagon>(currentRoom->getShape());
-        if (currentShape->overlaps(*currentObjectShape)) {
+        const auto& currentShape = static_cast<const planar::IntOctagon&>(*currentRoom->shapeRef());
+        if (currentShape.overlaps(*currentObjectShape)) {
           if (fastCast<CompleteFreeSpaceExpansionRoom>(currentObject) != nullptr &&
               ignoreShape != nullptr) {
-            planar::IntOctagonPtr intersection = currentShape->intersection(*currentObjectShape);
+            planar::IntOctagonPtr intersection = currentShape.intersection(*currentObjectShape);
             if (ignoreShape->contains(*intersection)) {
-              if (!ignoreShape->contains(*currentShape)) {
+              if (!ignoreShape->contains(currentShape)) {
                 newResult.push_back(currentRoom);
-                newBoundingShape = newBoundingShape->unionWith(*currentShape);
+                newBoundingShape = newBoundingShape->unionWith(currentShape);
               }
               continue;
             }
@@ -413,7 +414,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
           }
         } else {
           newResult.push_back(currentRoom);
-          newBoundingShape = newBoundingShape->unionWith(*currentShape);
+          newBoundingShape = newBoundingShape->unionWith(currentShape);
         }
       }
       if (hadRoomsBeforeObstacle && newResult.empty()) {
@@ -425,6 +426,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
         break;
       }
       boundingShape = newBoundingShape;
+      boundingBounds = boundingShape->bounds();
     } else {
       auto* inner = static_cast<InnerNode*>(currentNode);
       TreeNode* first = inner->firstChild.get();
@@ -460,7 +462,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::divideLargeRoom(
 ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::restrainShape(
     const IncompleteFreeSpaceExpansionRoom& incompleteRoom, const planar::IntOctagon& obstacleShape) {
   IncompleteRooms result;
-  planar::TileShapePtr containedShape = incompleteRoom.getContainedShape();
+  const planar::TileShapePtr& containedShape = incompleteRoom.getContainedShape();
   if (containedShape == nullptr || containedShape->isEmpty()) {
     logger::debug("ShapeSearchTree45Degree.restrain_shape: shapeToBeContained is empty");
     return result;
@@ -477,11 +479,18 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::restrainShape(
     logger::warn("restrain_shape: incompatible shape type");
     return {};
   }
-  planar::IntOctagonPtr roomShape;
-  const planar::TileShapePtr& rawRoomShape = incompleteRoom.getShape();
+  // Port only: the room octagon is used by reference (no shared_ptr from boundingOctagon() of an
+  // IntOctagon, which returns the octagon itself); roomShapeHolder keeps a Simplex's octagon.
+  planar::IntOctagonPtr roomShapeHolder;
+  const planar::IntOctagon* roomShape = nullptr;
+  const planar::TileShapePtr& rawRoomShape = incompleteRoom.shapeRef();
   if (rawRoomShape != nullptr && (rawRoomShape->isIntOctagon() ||
                                   fastCast<const planar::Simplex>(rawRoomShape.get()) != nullptr)) {
-    roomShape = rawRoomShape->boundingOctagon();
+    roomShape = fastCast<const planar::IntOctagon>(rawRoomShape.get());
+    if (roomShape == nullptr) {
+      roomShapeHolder = rawRoomShape->boundingOctagon();
+      roomShape = roomShapeHolder.get();
+    }
     if (roomShape == nullptr) {
       logger::warn("restrain_shape: cannot convert room shape Simplex to IntOctagon");
       return {};

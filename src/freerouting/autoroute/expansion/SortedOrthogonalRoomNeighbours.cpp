@@ -82,7 +82,7 @@ class OrthogonalNeighbours {
       : completedRoom(std::move(completedRoom)),
         sortedNeighbours([](const NeighbourPtr& a, const NeighbourPtr& b) { return a->compareTo(*b); }),
         fromRoom_(fromRoom),
-        isObstacleExpansionRoom_(dynamic_cast<ObstacleExpansionRoom*>(&fromRoom) != nullptr),
+        isObstacleExpansionRoom_(fastCast<ObstacleExpansionRoom>(&fromRoom) != nullptr),
         roomShape_(planar::as<planar::IntBox>(this->completedRoom->getShape())) {}
 
   std::shared_ptr<CompleteExpansionRoom> completedRoom;
@@ -169,9 +169,9 @@ std::unique_ptr<OrthogonalNeighbours> OrthogonalNeighbours::calculateNeighbours(
     return nullptr;
   }
   std::shared_ptr<CompleteExpansionRoom> completedRoom;
-  if (dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&room) != nullptr) {
+  if (fastCast<IncompleteFreeSpaceExpansionRoom>(&room) != nullptr) {
     completedRoom = std::make_shared<CompleteFreeSpaceExpansionRoom>(roomShape, room.getLayer(), roomIdNo);
-  } else if (dynamic_cast<ObstacleExpansionRoom*>(&room) != nullptr) {
+  } else if (fastCast<ObstacleExpansionRoom>(&room) != nullptr) {
     completedRoom = std::dynamic_pointer_cast<CompleteExpansionRoom>(room.shared_from_this());
   } else {
     logger::warn("SortedOrthogonalRoomNeighbours.calculate: unexpected expansion room type");
@@ -190,7 +190,7 @@ std::unique_ptr<OrthogonalNeighbours> OrthogonalNeighbours::calculateNeighbours(
                      return e1.shapeIndexInObject < e2.shapeIndexInObject;
                    });
   auto* fsRoom = fastCast<CompleteFreeSpaceExpansionRoom>(completedRoom.get());
-  auto* obsRoom = dynamic_cast<ObstacleExpansionRoom*>(completedRoom.get());
+  auto* obsRoom = fastCast<ObstacleExpansionRoom>(completedRoom.get());
   for (const ShapeTree::TreeEntry& currentEntry : overlappingObjects) {
     auto* currentObject = fastCast<SearchTreeObject>(currentEntry.object);
     if (sameObject(currentObject, &room)) {
@@ -401,7 +401,7 @@ void OrthogonalNeighbours::insertIncompleteRoom(maze::AutorouteEngine& autoroute
 }
 
 bool OrthogonalNeighbours::tryRemoveEdge(int netNumber, ShapeSearchTree& autorouteSearchTree) {
-  auto* currentIncompleteRoom = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&fromRoom_);
+  auto* currentIncompleteRoom = fastCast<IncompleteFreeSpaceExpansionRoom>(&fromRoom_);
   if (currentIncompleteRoom == nullptr) {
     return false;
   }
@@ -470,7 +470,7 @@ std::shared_ptr<CompleteExpansionRoom> calculateOrthogonalRoomNeighbours(Expansi
     return calculateOrthogonalRoomNeighbours(room, autorouteEngine);
   }
   if (roomNeighbours->sortedNeighbours.empty()) {
-    if (auto* obstacleRoom = dynamic_cast<ObstacleExpansionRoom*>(result.get())) {
+    if (auto* obstacleRoom = fastCast<ObstacleExpansionRoom>(result.get())) {
       OrthogonalNeighbours::calculateIncompleteRoomsWithEmptyNeighbours(*obstacleRoom, autorouteEngine);
     }
   } else {

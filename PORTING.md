@@ -283,6 +283,18 @@ CLI session file); none of them exists in Java.
   shapes) use `datastructures::OnceFlag` instead of `std::once_flag`: same once-only semantics
   without an operating system object (with MinGW every `std::once_flag` creates and closes a
   kernel event on first use).
+- `OctagonBounds` (`OctagonBounds.hpp`): the 8 border values of an `IntOctagon` as a plain value
+  with inline `intersects` / `overlaps` (the Java comparisons). `TreeNode::octagonBounds` copies
+  them next to the node, so the `MinAreaTree` search and the 45 degree `completeShape` do not
+  follow a pointer per node; `completeShape` refreshes the query bounds whenever it shrinks its
+  bounding shape. `IntOctagon`/`IntBox` intersection compares the box bounds directly instead of
+  allocating `toIntOctagon()`.
+- `fastCast` also covers the expansion rooms (`CompleteExpansionRoom`, `FreeSpaceExpansionRoom`,
+  `IncompleteFreeSpaceExpansionRoom`, `ObstacleExpansionRoom`) and the expandable objects
+  (`ExpansionDoor`, `TargetItemExpansionDoor`, `ExpansionDrill`, `DrillPage`).
+- Fewer `shared_ptr` copies in hot loops: `completeNeighbourRooms` scans the doors by raw pointer
+  (a door is copied only while an obstacle room's doors are recalculated), and the 45 degree
+  `completeShape` / `restrainShape` use the room octagons by reference (`shapeRef()`).
 - Tried and dropped: LTO (`-flto`) does not link with MinGW (`.gnu.linkonce` thunk conflicts).
 
 ## Temporary stubs

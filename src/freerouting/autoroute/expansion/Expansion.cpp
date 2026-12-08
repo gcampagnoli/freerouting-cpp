@@ -107,11 +107,11 @@ void CompleteFreeSpaceExpansionRoom::setSearchTreeEntries(
 }
 
 int CompleteFreeSpaceExpansionRoom::compareTo(const datastructures::ComparableObject& other) const {
-  if (dynamic_cast<const FreeSpaceExpansionRoom*>(&other) != nullptr) {
-    auto* otherRoom = fastCast<const CompleteFreeSpaceExpansionRoom>(&other);
-    if (otherRoom == nullptr) {
-      throw std::bad_cast();  // Java ClassCastException
-    }
+  // Java: other instanceof FreeSpaceExpansionRoom, then a cast to CompleteFreeSpaceExpansionRoom.
+  // The only FreeSpaceExpansionRoom that is also a ComparableObject is
+  // CompleteFreeSpaceExpansionRoom (IncompleteFreeSpaceExpansionRoom is not stored in trees), so
+  // the cast cannot fail and one type query gives the same result without RTTI.
+  if (auto* otherRoom = fastCast<const CompleteFreeSpaceExpansionRoom>(&other)) {
     return otherRoom->id_ - this->id_;
   }
   return -1;
@@ -138,7 +138,7 @@ bool CompleteFreeSpaceExpansionRoom::isObstacle(int) const { return true; }
 bool CompleteFreeSpaceExpansionRoom::isTraceObstacle(int) const { return true; }
 
 bool CompleteFreeSpaceExpansionRoom::removeDoor(const ExpandableObject* door) {
-  if (dynamic_cast<const TargetItemExpansionDoor*>(door) != nullptr) {
+  if (fastCast<const TargetItemExpansionDoor>(door) != nullptr) {
     return removeFirst(targetDoors_, door);
   }
   return FreeSpaceExpansionRoom::removeDoor(door);
@@ -346,7 +346,7 @@ ExpansionRoom* ExpansionDoor::otherRoom(const ExpansionRoom* room) const {
 }
 
 CompleteExpansionRoom* ExpansionDoor::otherRoom(const CompleteExpansionRoom* room) const {
-  return dynamic_cast<CompleteExpansionRoom*>(otherRoom(static_cast<const ExpansionRoom*>(room)));
+  return fastCast<CompleteExpansionRoom>(otherRoom(static_cast<const ExpansionRoom*>(room)));
 }
 
 int ExpansionDoor::mazeSearchElementCount() const {

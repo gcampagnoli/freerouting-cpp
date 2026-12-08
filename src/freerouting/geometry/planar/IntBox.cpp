@@ -224,7 +224,8 @@ bool IntBox::intersects(const IntBox& other) const {
 }
 
 bool IntBox::intersects(const IntOctagon& other) const {
-  return other.intersects(*toIntOctagon());
+  // Port only: same test as other.intersects(*toIntOctagon()) without allocating the octagon.
+  return other.bounds().intersects(OctagonBounds::ofBox(ll->x, ll->y, ur->x, ur->y));
 }
 
 bool IntBox::intersects(const Simplex& other) const { return other.intersects(*toSimplex()); }

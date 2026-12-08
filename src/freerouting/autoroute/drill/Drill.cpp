@@ -54,7 +54,7 @@ bool ExpansionDrill::calculateExpansionRooms(maze::AutorouteEngine& autorouteEng
     std::shared_ptr<CompleteExpansionRoom> foundRoom;
     auto it = overlaps.begin();
     while (it != overlaps.end()) {
-      auto* currentRoom = dynamic_cast<CompleteExpansionRoom*>(*it);
+      auto* currentRoom = fastCast<CompleteExpansionRoom>(*it);
       if (currentRoom == nullptr) {
         it = overlaps.erase(it);
         continue;

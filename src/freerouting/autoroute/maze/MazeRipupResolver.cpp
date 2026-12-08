@@ -78,7 +78,7 @@ int MazeRipupResolver::checkRipup(const MazeListElement& listElement, Item& obst
   expansion::CompleteExpansionRoom* previousRoom = listElement.door->otherRoom(listElement.nextRoom.get());
   bool roomWasShoved = listElement.adjustment != MazeSearchElement::Adjustment::NONE;
   Item* previousItem = nullptr;
-  if (auto* room = dynamic_cast<expansion::ObstacleExpansionRoom*>(previousRoom)) {
+  if (auto* room = fastCast<expansion::ObstacleExpansionRoom>(previousRoom)) {
     previousItem = room->getItem();
   }
   if (roomWasShoved) {
@@ -143,13 +143,13 @@ int MazeRipupResolver::checkRipup(const MazeListElement& listElement, Item& obst
 }
 
 bool MazeRipupResolver::checkLeavingRippedItem(const MazeListElement& listElement) {
-  auto* currentDoor = dynamic_cast<expansion::ExpansionDoor*>(listElement.door.get());
+  auto* currentDoor = fastCast<expansion::ExpansionDoor>(listElement.door.get());
   if (currentDoor == nullptr) {
     return false;
   }
   expansion::CompleteExpansionRoom* fromRoom =
       currentDoor->otherRoom(static_cast<const expansion::CompleteExpansionRoom*>(listElement.nextRoom.get()));
-  auto* obstacleRoom = dynamic_cast<expansion::ObstacleExpansionRoom*>(fromRoom);
+  auto* obstacleRoom = fastCast<expansion::ObstacleExpansionRoom>(fromRoom);
   if (obstacleRoom == nullptr) {
     return false;
   }

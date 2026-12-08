@@ -21,12 +21,16 @@ namespace freerouting::autoroute::expansion {
 /// Expansion area of the free space of the board.
 class FreeSpaceExpansionRoom : public virtual ExpansionRoom {
  public:
+  FreeSpaceExpansionRoom* asFreeSpaceExpansionRoom() override { return this; }
+  const FreeSpaceExpansionRoom* asFreeSpaceExpansionRoom() const override { return this; }
   void addDoor(ExpansionDoorPtr door) override { doors_.push_back(std::move(door)); }
   std::vector<ExpansionDoorPtr>& getDoors() override { return doors_; }
   void clearDoors() override { doors_.clear(); }
   void resetDoors() override;
   bool removeDoor(const ExpandableObject* door) override;
   geometry::planar::TileShapePtr getShape() const override { return shape_; }
+  /// Port only: getShape without the shared_ptr copy (hot loops of the shape tree).
+  const geometry::planar::TileShapePtr& shapeRef() const { return shape_; }
   void setShape(geometry::planar::TileShapePtr shape) { shape_ = std::move(shape); }
   int getLayer() const override { return layer_; }
   bool doorExists(const ExpansionRoom* other) const override;
@@ -45,6 +49,8 @@ class FreeSpaceExpansionRoom : public virtual ExpansionRoom {
 /// A free space expansion room whose shape is not yet completely calculated.
 class IncompleteFreeSpaceExpansionRoom final : public FreeSpaceExpansionRoom {
  public:
+  IncompleteFreeSpaceExpansionRoom* asIncompleteFreeSpaceExpansionRoom() override { return this; }
+  const IncompleteFreeSpaceExpansionRoom* asIncompleteFreeSpaceExpansionRoom() const override { return this; }
   /// shape may be nullptr (not yet restrained).
   IncompleteFreeSpaceExpansionRoom(geometry::planar::TileShapePtr shape, int layer,
                                    geometry::planar::TileShapePtr containedShape)

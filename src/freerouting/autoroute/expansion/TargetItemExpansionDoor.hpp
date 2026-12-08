@@ -17,6 +17,8 @@ namespace freerouting::autoroute::expansion {
 /// An expansion door leading to a start or destination item of the autoroute algorithm.
 class TargetItemExpansionDoor final : public ExpandableObject {
  public:
+  TargetItemExpansionDoor* asTargetItemExpansionDoor() override { return this; }
+  const TargetItemExpansionDoor* asTargetItemExpansionDoor() const override { return this; }
   /// room may be nullptr. Registers the door in the ExpansionArena.
   static TargetItemExpansionDoorPtr create(board::model::items::Item* item, int treeEntryNo,
                                            std::shared_ptr<CompleteExpansionRoom> room,

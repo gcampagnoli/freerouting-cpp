@@ -82,6 +82,8 @@ void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
   } release{pool, stack};
   stack.push_back(this->root.get());
   const auto* octagon = fastCast<const geometry::planar::IntOctagon>(&shape);
+  const geometry::planar::OctagonBounds octagonBounds =
+      octagon != nullptr ? octagon->bounds() : geometry::planar::OctagonBounds{};
   while (!stack.empty()) {
     TreeNode* currentNode = stack.back();
     stack.pop_back();
@@ -90,7 +92,7 @@ void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
     // IntOctagon.intersects(IntOctagon) is symmetric, so the direct call gives the same result as
     // the double dispatch of boundingShape->intersects(shape).
     bool intersects = octagon != nullptr && currentNode->boundingOctagon != nullptr
-                          ? currentNode->boundingOctagon->intersects(*octagon)
+                          ? currentNode->octagonBounds.intersects(octagonBounds)
                           : currentNode->boundingShape->intersects(static_cast<const Shape&>(shape));
     if (intersects) {
       if (currentNode->isLeaf) {

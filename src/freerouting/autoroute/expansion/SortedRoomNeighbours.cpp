@@ -174,9 +174,9 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
                                                 ShapeSearchTree& autorouteSearchTree, int roomIdNo) {
   planar::TileShapePtr roomShape = room.getShape();
   std::shared_ptr<CompleteExpansionRoom> completedRoom;
-  if (dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&room) != nullptr) {
+  if (fastCast<IncompleteFreeSpaceExpansionRoom>(&room) != nullptr) {
     completedRoom = std::make_shared<CompleteFreeSpaceExpansionRoom>(roomShape, room.getLayer(), roomIdNo);
-  } else if (dynamic_cast<ObstacleExpansionRoom*>(&room) != nullptr) {
+  } else if (fastCast<ObstacleExpansionRoom>(&room) != nullptr) {
     completedRoom = asCompleteRoomPtr(room);
   } else {
     logger::warn("SortedRoomNeighbours.calculate: unexpected expansion room type");
@@ -194,7 +194,7 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
                      }
                      return e1.shapeIndexInObject < e2.shapeIndexInObject;
                    });
-  bool roomIsIncomplete = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&room) != nullptr;
+  bool roomIsIncomplete = fastCast<IncompleteFreeSpaceExpansionRoom>(&room) != nullptr;
   for (const ShapeTree::TreeEntry& currentEntry : overlappingObjects) {
     auto* currentObject = fastCast<SearchTreeObject>(currentEntry.object);
     if (sameObject(currentObject, &room)) {
@@ -209,7 +209,7 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
     planar::TileShapePtr intersection = roomShape->intersection(*currentShape);
     int dimension = intersection->dimension();
     if (dimension > 1) {
-      auto* obstacleRoom = dynamic_cast<ObstacleExpansionRoom*>(completedRoom.get());
+      auto* obstacleRoom = fastCast<ObstacleExpansionRoom>(completedRoom.get());
       auto* currentItem = fastCast<Item>(currentObject);
       if (obstacleRoom != nullptr && currentItem != nullptr) {
         if (currentItem->isRoutable()) {
@@ -329,7 +329,7 @@ void calculateTargetDoors(CompleteFreeSpaceExpansionRoom& room,
 }
 
 bool Neighbours::tryRemoveEdge(int netNumber, ShapeSearchTree& autorouteSearchTree) {
-  auto* currentIncompleteRoom = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&fromRoom);
+  auto* currentIncompleteRoom = fastCast<IncompleteFreeSpaceExpansionRoom>(&fromRoom);
   if (currentIncompleteRoom == nullptr) {
     return false;
   }
@@ -413,7 +413,7 @@ void Neighbours::calculateNewIncompleteRooms(maze::AutorouteEngine& autorouteEng
       bool firstTime = true;
       for (;;) {
         bool cornerCutOff = false;
-        if (auto* incompleteRoom = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&fromRoom)) {
+        if (auto* incompleteRoom = fastCast<IncompleteFreeSpaceExpansionRoom>(&fromRoom)) {
           if (currentTouchingSideNo == lastTouchingSideNo && firstTouchingSideNo != lastTouchingSideNo) {
             planar::IntPointPtr cutLineStart = prevNeighbour->lastCorner()->toFloat().round();
             planar::IntPointPtr cutLineEnd = nextNeighbour->firstCorner()->toFloat().round();
@@ -517,7 +517,7 @@ std::shared_ptr<CompleteExpansionRoom> SortedRoomNeighbours::calculate(Expansion
     return calculate(room, autorouteEngine);
   }
   if (roomNeighbours->sortedNeighbours.empty()) {
-    if (dynamic_cast<ObstacleExpansionRoom*>(result.get()) != nullptr) {
+    if (fastCast<ObstacleExpansionRoom>(result.get()) != nullptr) {
       calculateIncompleteRoomsWithEmptyNeighbours(dynamic_cast<ObstacleExpansionRoom&>(room), autorouteEngine);
     }
   } else {
@@ -539,8 +539,8 @@ bool SortedRoomNeighbours::insertDoorOk(ExpansionRoom& room1, ExpansionRoom& roo
   if (room1.doorExists(&room2)) {
     return false;
   }
-  auto* obsRoom1 = dynamic_cast<ObstacleExpansionRoom*>(&room1);
-  auto* obsRoom2 = dynamic_cast<ObstacleExpansionRoom*>(&room2);
+  auto* obsRoom1 = fastCast<ObstacleExpansionRoom>(&room1);
+  auto* obsRoom2 = fastCast<ObstacleExpansionRoom>(&room2);
   if (obsRoom1 != nullptr && obsRoom2 != nullptr) {
     return obsRoom1->getItem()->sharesNet(*obsRoom2->getItem());
   }

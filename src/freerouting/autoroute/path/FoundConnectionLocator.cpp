@@ -86,7 +86,7 @@ TileShapePtr calculateWidthSafeTargetShape(const TargetItemExpansionDoor& door, 
     return targetShape.intersection(*door.room->getShape());
   }
   int layer = door.room->getLayer();
-  int shrinkOffset = dynamic_cast<ObstacleExpansionRoom*>(door.room.get()) != nullptr
+  int shrinkOffset = fastCast<ObstacleExpansionRoom>(door.room.get()) != nullptr
                          ? ctrl.compensatedTraceHalfWidth[static_cast<size_t>(layer)]
                          : ctrl.getTraceClearanceOffset(layer);
   TileShapePtr safeRoomShape = offsetTile(*door.room->getShape(), -shrinkOffset);
@@ -230,11 +230,11 @@ void FoundConnectionLocator::locate(const MazeSearchEngine::Result& mazeSearchRe
   startLayer = startDoor->room->getLayer();
   currentFromDoorIndex = 0;
   bool atFanoutEnd = false;
-  if (auto* currentDestinationDoor = dynamic_cast<TargetItemExpansionDoor*>(mazeSearchResult.destinationDoor.get())) {
+  if (auto* currentDestinationDoor = fastCast<TargetItemExpansionDoor>(mazeSearchResult.destinationDoor.get())) {
     targetItem = currentDestinationDoor->item;
     targetLayer = currentDestinationDoor->room->getLayer();
     currentFromPoint = calculateStartingPoint(*currentDestinationDoor, searchTree, ctrl);
-  } else if (auto* currentDrill = dynamic_cast<ExpansionDrill*>(mazeSearchResult.destinationDoor.get())) {
+  } else if (auto* currentDrill = fastCast<ExpansionDrill>(mazeSearchResult.destinationDoor.get())) {
     targetItem = nullptr;
     currentFromPoint = currentDrill->location->toFloat();
     targetLayer = currentDrill->firstLayer + mazeSearchResult.sectionNoOfDoor;
@@ -256,7 +256,7 @@ void FoundConnectionLocator::locate(const MazeSearchEngine::Result& mazeSearchRe
     } else {
       currentTargetDoorIndex = currentFromDoorIndex + 1;
       while (currentTargetDoorIndex < backtrackLength && !layerChanged) {
-        if (dynamic_cast<ExpansionDrill*>(backtrackArray[static_cast<size_t>(currentTargetDoorIndex)].door.get()) !=
+        if (fastCast<ExpansionDrill>(backtrackArray[static_cast<size_t>(currentTargetDoorIndex)].door.get()) !=
             nullptr) {
           layerChanged = true;
         } else {
@@ -266,7 +266,7 @@ void FoundConnectionLocator::locate(const MazeSearchEngine::Result& mazeSearchRe
     }
     if (layerChanged) {
       auto* currentTargetDrill =
-          dynamic_cast<ExpansionDrill*>(backtrackArray.at(static_cast<size_t>(currentTargetDoorIndex)).door.get());
+          fastCast<ExpansionDrill>(backtrackArray.at(static_cast<size_t>(currentTargetDoorIndex)).door.get());
       if (currentTargetDrill == nullptr) {
         throw std::runtime_error("FoundConnectionLocator: ClassCastException, ExpansionDrill expected");
       }
@@ -315,15 +315,15 @@ std::vector<FoundConnectionLocator::BacktrackElement> FoundConnectionLocator::ba
   expansion::ExpandableObjectPtr currentBacktrackDoor = mazeSearchResult.destinationDoor;
   MazeSearchElement* currentMazeSearchElement =
       &currentBacktrackDoor->getMazeSearchElement(mazeSearchResult.sectionNoOfDoor);
-  if (auto* door = dynamic_cast<TargetItemExpansionDoor*>(currentBacktrackDoor.get())) {
+  if (auto* door = fastCast<TargetItemExpansionDoor>(currentBacktrackDoor.get())) {
     currentNextRoom = door->room;
-  } else if (auto* currentDrill = dynamic_cast<ExpansionDrill*>(currentBacktrackDoor.get())) {
+  } else if (auto* currentDrill = fastCast<ExpansionDrill>(currentBacktrackDoor.get())) {
     // Java indexes roomArr with firstLayer + sectionNo here (kept as is).
     currentNextRoom = currentDrill->roomArr.at(
         static_cast<size_t>(currentDrill->firstLayer + mazeSearchResult.sectionNoOfDoor));
     if (currentMazeSearchElement->roomRipped) {
       for (const auto& tmpRoom : currentDrill->roomArr) {
-        if (auto* room = dynamic_cast<ObstacleExpansionRoom*>(tmpRoom.get())) {
+        if (auto* room = fastCast<ObstacleExpansionRoom>(tmpRoom.get())) {
           rippedItemList.insert(room->getItem());
           if (ripupCosts != nullptr) {
             (*ripupCosts)[room->getItem()] = currentMazeSearchElement->ripupCost;
@@ -344,7 +344,7 @@ std::vector<FoundConnectionLocator::BacktrackElement> FoundConnectionLocator::ba
       logger::warn("FoundConnectionLocator: currentSectionNo to big");
       currentSectionNo = currentBacktrackDoor->mazeSearchElementCount() - 1;
     }
-    if (auto* currentDrill = dynamic_cast<ExpansionDrill*>(currentBacktrackDoor.get())) {
+    if (auto* currentDrill = fastCast<ExpansionDrill>(currentBacktrackDoor.get())) {
       currentNextRoom = currentDrill->roomArr.at(static_cast<size_t>(currentSectionNo));
     } else {
       currentNextRoom = sharedRoom(currentBacktrackDoor->otherRoom(currentNextRoom.get()));
@@ -352,7 +352,7 @@ std::vector<FoundConnectionLocator::BacktrackElement> FoundConnectionLocator::ba
     currentMazeSearchElement = &currentBacktrackDoor->getMazeSearchElement(currentSectionNo);
     currentBacktrackElement = BacktrackElement{currentBacktrackDoor, currentSectionNo, currentNextRoom};
     if (currentMazeSearchElement->roomRipped) {
-      if (auto* room = dynamic_cast<ObstacleExpansionRoom*>(currentNextRoom.get())) {
+      if (auto* room = fastCast<ObstacleExpansionRoom>(currentNextRoom.get())) {
         rippedItemList.insert(room->getItem());
         if (ripupCosts != nullptr) {
           (*ripupCosts)[room->getItem()] = currentMazeSearchElement->ripupCost;
@@ -433,7 +433,7 @@ void FoundConnectionLocator::emitDiagnostics(const AutorouteDiagnostic::Sink& si
     if (element.nextRoom != nullptr) {
       element.nextRoom->emitDiagnostic(sink, intensity);
     }
-    if (auto* drill = dynamic_cast<ExpansionDrill*>(element.door.get())) {
+    if (auto* drill = fastCast<ExpansionDrill>(element.door.get())) {
       drill->emitDiagnostic(sink, intensity);
     }
   }
@@ -447,7 +447,7 @@ std::optional<FloatPoint> FoundConnectionLocator::adjustStartCorner() {
   if (currentFromInfo.nextRoom == nullptr) {
     return std::nullopt;
   }
-  double shrinkOffset = dynamic_cast<ObstacleExpansionRoom*>(currentFromInfo.nextRoom.get()) != nullptr
+  double shrinkOffset = fastCast<ObstacleExpansionRoom>(currentFromInfo.nextRoom.get()) != nullptr
                             ? ctrl.compensatedTraceHalfWidth[static_cast<size_t>(currentTraceLayer)]
                             : ctrl.getTraceClearanceOffset(currentTraceLayer);
   TileShapePtr shrinkedRoomShape = offsetTile(*currentFromInfo.nextRoom->getShape(), -shrinkOffset);
@@ -455,7 +455,7 @@ std::optional<FloatPoint> FoundConnectionLocator::adjustStartCorner() {
     return std::nullopt;
   }
   if (currentFromDoorIndex == 0) {
-    if (auto* padDoor = dynamic_cast<TargetItemExpansionDoor*>(currentFromInfo.door.get())) {
+    if (auto* padDoor = fastCast<TargetItemExpansionDoor>(currentFromInfo.door.get())) {
       if (auto* pin = dynamic_cast<Pin*>(padDoor->item)) {
         TileShapePtr copper = pin->getTileShape(padDoor->treeEntryNo);
         if (copper != nullptr) {
@@ -654,7 +654,7 @@ std::vector<FoundConnectionLocator::NextCorner> FoundConnectionLocator45Degree::
   }
   TileShapePtr roomShape = currentFromInfo.nextRoom->getShape();
   int traceHalfwidth = ctrl.compensatedTraceHalfWidth[static_cast<size_t>(currentTraceLayer)];
-  int shrinkOffset = dynamic_cast<ObstacleExpansionRoom*>(currentFromInfo.nextRoom.get()) != nullptr
+  int shrinkOffset = fastCast<ObstacleExpansionRoom>(currentFromInfo.nextRoom.get()) != nullptr
                          ? traceHalfwidth
                          : ctrl.getTraceClearanceOffset(currentTraceLayer);
   int traceHalfwidthAdd = shrinkOffset;

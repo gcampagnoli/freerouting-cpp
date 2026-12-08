@@ -135,9 +135,9 @@ std::unique_ptr<Neighbours45> Neighbours45::calculateNeighbours(ExpansionRoom& r
                                                                 int roomIdNo) {
   planar::TileShapePtr roomShape = room.getShape();
   std::shared_ptr<CompleteExpansionRoom> completedRoom;
-  if (dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&room) != nullptr) {
+  if (fastCast<IncompleteFreeSpaceExpansionRoom>(&room) != nullptr) {
     completedRoom = std::make_shared<CompleteFreeSpaceExpansionRoom>(roomShape, room.getLayer(), roomIdNo);
-  } else if (dynamic_cast<ObstacleExpansionRoom*>(&room) != nullptr) {
+  } else if (fastCast<ObstacleExpansionRoom>(&room) != nullptr) {
     completedRoom = std::dynamic_pointer_cast<CompleteExpansionRoom>(room.shared_from_this());
   } else {
     logger::warn("Sorted45DegreeRoomNeighbours.calculate_neighbours: unexpected expansion room type");
@@ -157,7 +157,7 @@ std::unique_ptr<Neighbours45> Neighbours45::calculateNeighbours(ExpansionRoom& r
                      return e1.shapeIndexInObject < e2.shapeIndexInObject;
                    });
   auto* fsRoom = fastCast<CompleteFreeSpaceExpansionRoom>(completedRoom.get());
-  auto* obsRoom = dynamic_cast<ObstacleExpansionRoom*>(completedRoom.get());
+  auto* obsRoom = fastCast<ObstacleExpansionRoom>(completedRoom.get());
   for (const ShapeTree::TreeEntry& currentEntry : overlappingObjects) {
     auto* currentObject = fastCast<SearchTreeObject>(currentEntry.object);
     if (sameObject(currentObject, &room)) {
@@ -300,7 +300,7 @@ void Neighbours45::addSortedNeighbour(SearchTreeObject* searchTreeObject, planar
 
 void Neighbours45::calculateEdgeIncompleteRoomsOfObstacleExpansionRoom(int fromSideIndex, int toSideIndex,
                                                                        maze::AutorouteEngine& autorouteEngine) {
-  if (dynamic_cast<ObstacleExpansionRoom*>(&fromRoom_) == nullptr) {
+  if (fastCast<ObstacleExpansionRoom>(&fromRoom_) == nullptr) {
     logger::warn(
         "Sorted45DegreeRoomNeighbours.calculate_side_incomplete_rooms_of_obstacle_expansion_room:"
         " ObstacleExpansionRoom expected for this.fromRoom");
@@ -341,7 +341,7 @@ void Neighbours45::calculateEdgeIncompleteRoomsOfObstacleExpansionRoom(int fromS
 }
 
 bool Neighbours45::tryRemoveEdgeLine(int netNumber, ShapeSearchTree& autorouteSearchTree) {
-  auto* currentIncompleteRoom = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&fromRoom_);
+  auto* currentIncompleteRoom = fastCast<IncompleteFreeSpaceExpansionRoom>(&fromRoom_);
   if (currentIncompleteRoom == nullptr) {
     return false;
   }
@@ -466,7 +466,7 @@ void Neighbours45::calculateNewIncompleteRooms(maze::AutorouteEngine& autorouteE
   planar::IntOctagonPtr boardBoundingOct = autorouteEngine.board->getBoundingBox()->boundingOctagon();
   std::vector<NeighbourPtr> neighbours = sortedNeighbours.toVector();
   NeighbourPtr prevNeighbour = neighbours.back();
-  bool fromObstacleRoom = dynamic_cast<ObstacleExpansionRoom*>(&fromRoom_) != nullptr;
+  bool fromObstacleRoom = fastCast<ObstacleExpansionRoom>(&fromRoom_) != nullptr;
   if (fromObstacleRoom && neighbours.size() == 1) {
     calculateNewIncompleteRoomsForObstacleExpansionRoom(prevNeighbour, prevNeighbour, autorouteEngine);
     return;
@@ -615,7 +615,7 @@ std::shared_ptr<CompleteExpansionRoom> calculate45DegreeRoomNeighbours(Expansion
     return calculate45DegreeRoomNeighbours(room, autorouteEngine);
   }
   if (roomNeighbours->sortedNeighbours.empty()) {
-    if (dynamic_cast<ObstacleExpansionRoom*>(result.get()) != nullptr) {
+    if (fastCast<ObstacleExpansionRoom>(result.get()) != nullptr) {
       roomNeighbours->calculateEdgeIncompleteRoomsOfObstacleExpansionRoom(0, 7, autorouteEngine);
     }
   } else {

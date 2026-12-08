@@ -168,7 +168,7 @@ bool MazeSearchEngine::addToExpansionList(MazeListElement element) {
         return false;
       }
     }
-    if (auto* drill = dynamic_cast<drill::ExpansionDrill*>(element.door.get())) {
+    if (auto* drill = fastCast<drill::ExpansionDrill>(element.door.get())) {
       double minLen = fanout != nullptr && fanout->minEscapeLengthMm ? *fanout->minEscapeLengthMm * 1000.0 : 500.0;
       double resolution = resolutionUm(*autorouteEngine.board);
       double drillDist = drill->location->toFloat().distance(pinCenterFloat);
@@ -190,17 +190,17 @@ std::string MazeSearchEngine::describeExpandable(const ExpandableObject* door) {
   } catch (const std::exception&) {
     sectionCount = "uninitialized";
   }
-  if (auto* targetDoor = dynamic_cast<const TargetItemExpansionDoor*>(door)) {
+  if (auto* targetDoor = fastCast<const TargetItemExpansionDoor>(door)) {
     return "TargetItemExpansionDoor/item=" + std::to_string(targetDoor->item->getId()) +
            "/tree_entry=" + std::to_string(targetDoor->treeEntryNo) + "/dim=" + std::to_string(door->getDimension()) +
            "/sections=" + sectionCount;
   }
-  if (auto* drill = dynamic_cast<const drill::ExpansionDrill*>(door)) {
+  if (auto* drill = fastCast<const drill::ExpansionDrill>(door)) {
     return "ExpansionDrill/location=" + drill->location->toString() + "/layers=" + std::to_string(drill->firstLayer) +
            "-" + std::to_string(drill->lastLayer) + "/dim=" + std::to_string(door->getDimension()) +
            "/sections=" + sectionCount;
   }
-  std::string name = dynamic_cast<const ExpansionDoor*>(door) != nullptr ? "ExpansionDoor" : "DrillPage";
+  std::string name = fastCast<const ExpansionDoor>(door) != nullptr ? "ExpansionDoor" : "DrillPage";
   return name + "/bounds=" + boundsString(*door->getShape()->boundingBox()) +
          "/dim=" + std::to_string(door->getDimension()) + "/sections=" + sectionCount;
 }
@@ -209,7 +209,7 @@ std::string MazeSearchEngine::describeRoom(const CompleteExpansionRoom* room) {
   if (room == nullptr) {
     return "null";
   }
-  std::string name = dynamic_cast<const ObstacleExpansionRoom*>(room) != nullptr ? "ObstacleExpansionRoom"
+  std::string name = fastCast<const ObstacleExpansionRoom>(room) != nullptr ? "ObstacleExpansionRoom"
                                                                                  : "CompleteFreeSpaceExpansionRoom";
   return name + "/layer=" + std::to_string(room->getLayer()) + "/bounds=" +
          boundsString(*room->getShape()->boundingBox());
@@ -298,19 +298,19 @@ bool MazeSearchEngine::occupyNextElement() {
   currentDoorSection->roomRipped = listElement.roomRipped;
   currentDoorSection->ripupCost = listElement.ripupCost;
   currentDoorSection->adjustment = listElement.adjustment;
-  if (dynamic_cast<drill::DrillPage*>(listElement.door.get()) != nullptr) {
+  if (fastCast<drill::DrillPage>(listElement.door.get()) != nullptr) {
     expansionEngine_->expandToDrillsOfPage(listElement);
     return true;
   }
-  if (auto* currentDoor = dynamic_cast<TargetItemExpansionDoor*>(listElement.door.get())) {
+  if (auto* currentDoor = fastCast<TargetItemExpansionDoor>(listElement.door.get())) {
     if (currentDoor->isDestinationDoor()) {
       destinationDoor_ = listElement.door;
       sectionNoOfDestinationDoor_ = listElement.sectionNoOfDoor;
       return false;
     }
   }
-  bool doorIsDrill = dynamic_cast<drill::ExpansionDrill*>(listElement.door.get()) != nullptr;
-  bool backtrackIsDrill = dynamic_cast<drill::ExpansionDrill*>(listElement.backtrackDoor.get()) != nullptr;
+  bool doorIsDrill = fastCast<drill::ExpansionDrill>(listElement.door.get()) != nullptr;
+  bool backtrackIsDrill = fastCast<drill::ExpansionDrill>(listElement.backtrackDoor.get()) != nullptr;
   if (ctrl.isFanout && doorIsDrill && backtrackIsDrill && fanoutMayStopAt(listElement)) {
     const MazeListElement& end =
         firstPlaneDrill_ && isFarFromFirstPlaneDrill(listElement) ? *firstPlaneDrill_ : listElement;
@@ -331,7 +331,7 @@ bool MazeSearchEngine::occupyNextElement() {
 }
 
 bool MazeSearchEngine::fanoutMayStopAt(const MazeListElement& listElement) {
-  auto* drill = dynamic_cast<drill::ExpansionDrill*>(listElement.door.get());
+  auto* drill = fastCast<drill::ExpansionDrill>(listElement.door.get());
   int layer = drill->firstLayer + listElement.sectionNoOfDoor;
   if (ctrl.layerActive[static_cast<size_t>(layer)]) {
     return true;
@@ -345,7 +345,7 @@ bool MazeSearchEngine::fanoutMayStopAt(const MazeListElement& listElement) {
       return true;
     }
   }
-  auto* fromDrill = dynamic_cast<drill::ExpansionDrill*>(listElement.backtrackDoor.get());
+  auto* fromDrill = fastCast<drill::ExpansionDrill>(listElement.backtrackDoor.get());
   int fromLayer = fromDrill->firstLayer + listElement.sectionNoOfBacktrackDoor;
   if (!firstPlaneDrill_ && everyViaThroughPlaneReachesAnActiveLayer(fromLayer, layer)) {
     firstPlaneDrill_ = listElement;
@@ -419,7 +419,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
   }
   double halfWidth = ctrl.compensatedTraceHalfWidth[static_cast<size_t>(layerIndex)];
   bool currentDoorIsSmall = false;
-  if (auto* currentDoor = dynamic_cast<ExpansionDoor*>(listElement.door.get())) {
+  if (auto* currentDoor = fastCast<ExpansionDoor>(listElement.door.get())) {
     double halfWidthAdd = halfWidth + AutorouteEngine::TRACE_WIDTH_TOLERANCE;
     if (ctrl.withNeckdown) {
       double neckDownHalfWidth = checkNeckDownAtDestPin(nextRoom);
@@ -433,7 +433,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
   autorouteEngine.completeNeighbourRooms(nextRoom);
   planar::FloatPoint shapeEntryMiddle = middleOf(listElement.shapeEntry);
   if (ctrl.withNeckdown) {
-    if (auto* door = dynamic_cast<TargetItemExpansionDoor*>(listElement.door.get())) {
+    if (auto* door = fastCast<TargetItemExpansionDoor>(listElement.door.get())) {
       if (auto* pin = dynamic_cast<board::model::items::Pin*>(door->item)) {
         double neckdownHalfWidth = pin->getTraceNeckdownHalfwidth(layerIndex);
         if (neckdownHalfWidth > 0) {
@@ -443,7 +443,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
     }
   }
   bool nextRoomIsThick = true;
-  if (auto* room = dynamic_cast<ObstacleExpansionRoom*>(&nextRoom)) {
+  if (auto* room = fastCast<ObstacleExpansionRoom>(&nextRoom)) {
     nextRoomIsThick = roomShapeIsThick(*room);
   } else {
     planar::TileShapePtr nextRoomShape = nextRoom.getShape();
@@ -461,7 +461,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
     }
   }
   if (!layerActive) {
-    if (auto* drill = dynamic_cast<drill::ExpansionDrill*>(listElement.door.get())) {
+    if (auto* drill = fastCast<drill::ExpansionDrill>(listElement.door.get())) {
       board::actions::ItemSelectionFilter filter{board::actions::ItemSelectionFilter::SelectableChoices::CONDUCTION};
       ItemSet pickedItems = autorouteEngine.board->pickItems(drill->location, layerIndex, &filter);
       for (Item* currentItem : pickedItems) {
@@ -476,7 +476,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
     return true;
   }
   int ripupCosts = 0;
-  if (dynamic_cast<expansion::FreeSpaceExpansionRoom*>(&nextRoom) != nullptr) {
+  if (fastCast<expansion::FreeSpaceExpansionRoom>(&nextRoom) != nullptr) {
     if (!listElement.alreadyChecked) {
       if (currentDoorIsSmall) {
         bool enterThroughSmallDoor = false;
@@ -488,7 +488,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
         }
       }
     }
-  } else if (auto* obstacleRoom = dynamic_cast<ObstacleExpansionRoom*>(&nextRoom)) {
+  } else if (auto* obstacleRoom = fastCast<ObstacleExpansionRoom>(&nextRoom)) {
     if (!listElement.alreadyChecked) {
       bool roomRippable = false;
       if (ctrl.ripupAllowed) {
@@ -540,7 +540,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
       somethingExpanded = true;
     }
   }
-  if (ctrl.viasAllowed && dynamic_cast<drill::ExpansionDrill*>(listElement.door.get()) == nullptr) {
+  if (ctrl.viasAllowed && fastCast<drill::ExpansionDrill>(listElement.door.get()) == nullptr) {
     if ((somethingExpanded || nextRoomIsThick) && fastCast<CompleteFreeSpaceExpansionRoom>(&nextRoom) != nullptr) {
       std::vector<drill::DrillPagePtr> overlappingDrillPages =
           autorouteEngine.drillPageArray.overlappingPages(*nextRoom.getShape());
@@ -548,7 +548,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
         expansionEngine_->expandToDrillPage(toDrillPage, listElement);
         somethingExpanded = true;
       }
-    } else if (auto* room = dynamic_cast<ObstacleExpansionRoom*>(&nextRoom)) {
+    } else if (auto* room = fastCast<ObstacleExpansionRoom>(&nextRoom)) {
       if (auto* currentVia = dynamic_cast<board::model::items::Via*>(room->getItem())) {
         drill::ExpansionDrill* drillInfo = currentVia->getAutorouteDrillInfo(autorouteEngine.autorouteSearchTree);
         std::shared_ptr<drill::ExpansionDrill> viaDrillInfo =
@@ -564,9 +564,9 @@ bool MazeSearchEngine::expandToTargetDoors(const MazeListElement& listElement, b
                                            bool currentDoorIsSmall, const planar::FloatPoint& shapeEntryMiddle) {
   if (currentDoorIsSmall) {
     bool enterThroughSmallDoor = false;
-    if (dynamic_cast<ExpansionDoor*>(listElement.door.get()) != nullptr) {
+    if (fastCast<ExpansionDoor>(listElement.door.get()) != nullptr) {
       CompleteExpansionRoom* fromRoom = listElement.door->otherRoom(listElement.nextRoom.get());
-      if (dynamic_cast<ObstacleExpansionRoom*>(fromRoom) != nullptr) {
+      if (fastCast<ObstacleExpansionRoom>(fromRoom) != nullptr) {
         enterThroughSmallDoor = true;
       }
     }
@@ -973,7 +973,7 @@ planar::TileShapePtr MazeSearchEngine::getWidthSafeTargetShape(const TargetItemE
     planar::TileShapePtr connectionShape = targetShape->intersection(*targetDoor->room->getShape());
     return connectionShape->isEmpty() ? nullptr : connectionShape;
   }
-  int shrinkOffset = dynamic_cast<ObstacleExpansionRoom*>(targetDoor->room.get()) != nullptr
+  int shrinkOffset = fastCast<ObstacleExpansionRoom>(targetDoor->room.get()) != nullptr
                          ? ctrl.compensatedTraceHalfWidth[static_cast<size_t>(layer)]
                          : ctrl.getTraceClearanceOffset(layer);
   planar::TileShapePtr safeRoomShape = planar::as<planar::TileShape>(targetDoor->room->getShape()->offset(-shrinkOffset));

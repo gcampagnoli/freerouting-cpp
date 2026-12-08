@@ -2,6 +2,7 @@
 //
 // The FANOUT_DIAG first_room_mismatch_detail trace of Java (identity hash codes) is dropped.
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/drill/DrillPage.hpp"
 #include "freerouting/autoroute/drill/ExpansionDrill.hpp"
 #include "freerouting/autoroute/expansion/ObstacleExpansionRoom.hpp"
@@ -101,8 +102,8 @@ void MazeExpansionEngine::expandToDrill(const std::shared_ptr<drill::ExpansionDr
   double viaRadius = ctrl.viaRadii[static_cast<size_t>(layer)];
   planar::ConvexShapePtr shrinkedDrillShape = drill->getShape()->shrink(viaRadius);
   planar::FloatPoint compareCorner = middleOf(fromElement.shapeEntry);
-  if (dynamic_cast<drill::DrillPage*>(fromElement.door.get()) != nullptr) {
-    if (auto* door = dynamic_cast<expansion::TargetItemExpansionDoor*>(fromElement.backtrackDoor.get())) {
+  if (fastCast<drill::DrillPage>(fromElement.door.get()) != nullptr) {
+    if (auto* door = fastCast<expansion::TargetItemExpansionDoor>(fromElement.backtrackDoor.get())) {
       if (auto* pin = dynamic_cast<board::model::items::Pin*>(door->item)) {
         std::optional<planar::FloatPoint> nearestExitCorner =
             pin->nearestTraceExitCorner(drill->location->toFloat(), traceHalfWidth, layer);
@@ -120,7 +121,7 @@ void MazeExpansionEngine::expandToDrill(const std::shared_ptr<drill::ExpansionDr
                           nearestPoint.weightedDistance(compareCorner, traceCost.horizontal, traceCost.vertical);
   expansion::ExpandableObjectPtr newBacktrackDoor;
   int newSectionNoOfBacktrackDoor;
-  if (dynamic_cast<drill::DrillPage*>(fromElement.door.get()) != nullptr) {
+  if (fastCast<drill::DrillPage>(fromElement.door.get()) != nullptr) {
     newBacktrackDoor = fromElement.backtrackDoor;
     newSectionNoOfBacktrackDoor = fromElement.sectionNoOfBacktrackDoor;
   } else {
@@ -219,7 +220,7 @@ void MazeExpansionEngine::expandToOtherLayers(const MazeListElement& listElement
   bool smdAttachedOnComponentSide = false;
   bool smdAttachedOnSolderSide = false;
   bool roomRipped;
-  if (auto* room = dynamic_cast<expansion::ObstacleExpansionRoom*>(
+  if (auto* room = fastCast<expansion::ObstacleExpansionRoom>(
           currentDrill->roomArr[static_cast<size_t>(listElement.sectionNoOfDoor)].get())) {
     if (!ctrl.ripupAllowed) {
       return;

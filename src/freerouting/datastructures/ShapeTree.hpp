@@ -3,6 +3,7 @@
 
 #include "freerouting/datastructures/ComparableObject.hpp"
 #include "freerouting/datastructures/ReentrantReadWriteLock.hpp"
+#include "freerouting/geometry/planar/OctagonBounds.hpp"
 #include "freerouting/geometry/planar/PlanarFwd.hpp"
 
 #include <memory>
@@ -55,6 +56,9 @@ class ShapeTree {
     /// Port only: boundingShape as IntOctagon (nullptr for other shapes) and the node kind, so the
     /// tree search avoids a dynamic_cast and a double dispatch per node.
     const geometry::planar::IntOctagon* boundingOctagon = nullptr;
+    /// Port only: copy of the borders of boundingOctagon (valid if boundingOctagon != nullptr), so
+    /// the tree searches test intersection on data next to the node without a pointer chase.
+    geometry::planar::OctagonBounds octagonBounds;
     bool isLeaf = false;
     void setBoundingShape(geometry::planar::RegularTileShapePtr shape);
   };

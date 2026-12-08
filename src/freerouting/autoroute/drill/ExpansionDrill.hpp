@@ -18,6 +18,8 @@ namespace freerouting::autoroute::drill {
 /// Layer change expansion object in the maze search algorithm.
 class ExpansionDrill final : public expansion::ExpandableObject {
  public:
+  ExpansionDrill* asExpansionDrill() override { return this; }
+  const ExpansionDrill* asExpansionDrill() const override { return this; }
   ExpansionDrill(geometry::planar::TileShapePtr shape, geometry::planar::PointPtr location,
                  int firstLayer, int lastLayer);
 

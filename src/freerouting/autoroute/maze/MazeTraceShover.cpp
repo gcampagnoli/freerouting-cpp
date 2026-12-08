@@ -1,5 +1,6 @@
 // Port of app.freerouting.autoroute.maze.MazeTraceShover
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/maze/MazeTraceShover.hpp"
 
 #include "freerouting/autoroute/expansion/ExpansionDoor.hpp"
@@ -68,7 +69,7 @@ T requireValue(const std::optional<T>& value, const char* where) {
 bool MazeTraceShover::checkShoveTraceLine(const MazeListElement& listElement, ObstacleExpansionRoom& obstacleRoom,
                                           board::facade::RoutingBoard& board, const AutorouteControl& ctrl,
                                           bool shoveToTheLeft, std::vector<DoorSection>& toDoorList) {
-  auto* fromDoor = dynamic_cast<ExpansionDoor*>(listElement.door.get());
+  auto* fromDoor = fastCast<ExpansionDoor>(listElement.door.get());
   if (fromDoor == nullptr) {
     return true;
   }
@@ -95,7 +96,7 @@ bool MazeTraceShover::checkShoveTraceLine(const MazeListElement& listElement, Ob
   std::optional<planar::LineSegment> shoveLineSegment;
   if (fromDoor->dimension == 2) {
     CompleteExpansionRoom* otherRoom = fromDoor->otherRoom(static_cast<const CompleteExpansionRoom*>(&obstacleRoom));
-    auto* otherObstacleRoom = dynamic_cast<ObstacleExpansionRoom*>(otherRoom);
+    auto* otherObstacleRoom = fastCast<ObstacleExpansionRoom>(otherRoom);
     if (otherObstacleRoom == nullptr) {
       return false;
     }
@@ -191,8 +192,8 @@ bool MazeTraceShover::checkShoveTraceLine(const MazeListElement& listElement, Ob
     if (currentDoor.get() == fromDoor) {
       continue;
     }
-    auto* room = dynamic_cast<ObstacleExpansionRoom*>(currentDoor->firstRoom.get());
-    auto* room1 = dynamic_cast<ObstacleExpansionRoom*>(currentDoor->secondRoom.get());
+    auto* room = fastCast<ObstacleExpansionRoom>(currentDoor->firstRoom.get());
+    auto* room1 = fastCast<ObstacleExpansionRoom>(currentDoor->secondRoom.get());
     if (room != nullptr && room1 != nullptr) {
       if (room->getItem() != room1->getItem()) {
         continue;

@@ -3,6 +3,7 @@
 
 #include "freerouting/datastructures/OnceFlag.hpp"
 #include "freerouting/geometry/planar/IntPoint.hpp"
+#include "freerouting/geometry/planar/OctagonBounds.hpp"
 #include "freerouting/geometry/planar/RegularTileShape.hpp"
 #include "freerouting/geometry/planar/ShapeBoundingDirections.hpp"
 
@@ -120,12 +121,18 @@ class IntOctagon final : public RegularTileShape {
   using TileShape::intersects;
   bool intersects(const Shape& other) const override;
   bool intersects(const IntBox& other) const override;
-  bool intersects(const IntOctagon& other) const override;
+  bool intersects(const IntOctagon& other) const override { return bounds().intersects(other.bounds()); }
   bool intersects(const Simplex& other) const override;
   bool intersects(const Circle& other) const override;
 
   /// True if the interiors of this octagon and other intersect.
-  bool overlaps(const IntOctagon& other) const;
+  bool overlaps(const IntOctagon& other) const { return bounds().overlaps(other.bounds()); }
+
+  /// Port only: the border values as a plain value (see OctagonBounds).
+  OctagonBounds bounds() const {
+    return {leftX, rightX, bottomY, topY, lowerLeftDiagonalX, upperRightDiagonalX, upperLeftDiagonalX,
+            lowerRightDiagonalX};
+  }
 
   int leftXValue(int y) const;
   int rightXValue(int y) const;

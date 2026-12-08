@@ -16,6 +16,7 @@ namespace freerouting::datastructures {
 
 void ShapeTree::TreeNode::setBoundingShape(geometry::planar::RegularTileShapePtr shape) {
   boundingOctagon = fastCast<const geometry::planar::IntOctagon>(shape.get());
+  if (boundingOctagon != nullptr) octagonBounds = boundingOctagon->bounds();
   boundingShape = std::move(shape);
 }
 
