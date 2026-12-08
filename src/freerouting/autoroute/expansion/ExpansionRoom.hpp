@@ -1,0 +1,56 @@
+#pragma once
+// Port of app.freerouting.autoroute.expansion.ExpansionRoom and CompleteExpansionRoom
+
+#include "freerouting/autoroute/AutorouteDiagnostic.hpp"
+#include "freerouting/geometry/planar/PlanarFwd.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace freerouting::board::searchtree {
+class SearchTreeObject;
+}
+
+namespace freerouting::autoroute::expansion {
+
+class ExpandableObject;
+class ExpansionDoor;
+class TargetItemExpansionDoor;
+
+using ExpansionDoorPtr = std::shared_ptr<ExpansionDoor>;
+using TargetItemExpansionDoorPtr = std::shared_ptr<TargetItemExpansionDoor>;
+
+/// A room for the expansion of the maze search.
+///
+/// Lifetime: rooms are owned by std::shared_ptr. Doors hold strong references to their rooms and
+/// rooms to their doors (Java GC semantics); ExpansionArena breaks the cycles at the points where
+/// Java makes the rooms unreachable. Java reference comparisons are pointer comparisons.
+class ExpansionRoom : public std::enable_shared_from_this<ExpansionRoom> {
+ public:
+  virtual ~ExpansionRoom() = default;
+
+  virtual void addDoor(ExpansionDoorPtr door) = 0;
+  /// The live door list (Java List).
+  virtual std::vector<ExpansionDoorPtr>& getDoors() = 0;
+  virtual void clearDoors() = 0;
+  virtual void resetDoors() = 0;
+  virtual bool doorExists(const ExpansionRoom* other) const = 0;
+  virtual bool removeDoor(const ExpandableObject* door) = 0;
+  virtual geometry::planar::TileShapePtr getShape() const = 0;
+  virtual int getLayer() const = 0;
+  virtual int getId() const = 0;
+};
+
+using ExpansionRoomPtr = std::shared_ptr<ExpansionRoom>;
+
+/// An expansion room whose shape is completely calculated.
+class CompleteExpansionRoom : public virtual ExpansionRoom {
+ public:
+  /// The target doors of this room (empty for rooms without target doors).
+  virtual const std::vector<TargetItemExpansionDoorPtr>& getTargetDoors() const = 0;
+  /// The object of this room (the room itself or the obstacle item).
+  virtual board::searchtree::SearchTreeObject* getObject() = 0;
+  virtual void emitDiagnostic(const AutorouteDiagnostic::Sink& sink, double intensity) = 0;
+};
+
+}  // namespace freerouting::autoroute::expansion

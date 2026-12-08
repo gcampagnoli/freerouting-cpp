@@ -1,0 +1,145 @@
+#pragma once
+// Port of app.freerouting.datastructures.ShapeTree
+
+#include "freerouting/datastructures/ComparableObject.hpp"
+#include "freerouting/datastructures/ReentrantReadWriteLock.hpp"
+#include "freerouting/geometry/planar/PlanarFwd.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace freerouting::geometry::planar {
+class ShapeBoundingDirections;
+}
+
+namespace freerouting::datastructures {
+
+/// Abstract binary search tree for shapes in the plane. The shapes are stored in the leaves;
+/// inner nodes hold a bounding shape of their subtree.
+///
+/// Ownership: the tree owns its nodes; leaves are additionally shared with the stored objects
+/// (setSearchTreeEntries), which hand them back to remove(). Leaves reference their object by
+/// a non-owning pointer (the object must remove its entries before it is destroyed).
+class ShapeTree {
+ public:
+  class Leaf;
+  using LeafPtr = std::shared_ptr<Leaf>;
+
+  /// Interface for objects storable in a ShapeTree (Java ShapeTree.Storable, which extends
+  /// Comparable<Object>).
+  class Storable : public virtual ComparableObject {
+   public:
+    /// Number of shapes of this object to store in tree.
+    virtual int treeShapeCount(const ShapeTree& tree) const = 0;
+    /// Shape number index of this object in tree.
+    virtual geometry::planar::TileShapePtr getTreeShape(const ShapeTree& tree, int index) const = 0;
+    /// Stores the entries of this object in tree.
+    virtual void setSearchTreeEntries(std::vector<LeafPtr> entries, const ShapeTree& tree) = 0;
+  };
+
+  /// Information of a single object stored in a tree.
+  struct TreeEntry {
+    Storable* object;
+    int shapeIndexInObject;
+  };
+
+  class InnerNode;
+
+  class TreeNode {
+   public:
+    virtual ~TreeNode() = default;
+    /// Read only: write through setBoundingShape (keeps boundingOctagon in sync).
+    geometry::planar::RegularTileShapePtr boundingShape;
+    InnerNode* parent = nullptr;
+    /// Port only: boundingShape as IntOctagon (nullptr for other shapes) and the node kind, so the
+    /// tree search avoids a dynamic_cast and a double dispatch per node.
+    const geometry::planar::IntOctagon* boundingOctagon = nullptr;
+    bool isLeaf = false;
+    void setBoundingShape(geometry::planar::RegularTileShapePtr shape);
+  };
+
+  class InnerNode final : public TreeNode {
+   public:
+    InnerNode(geometry::planar::RegularTileShapePtr boundingShape, InnerNode* parent) {
+      setBoundingShape(std::move(boundingShape));
+      this->parent = parent;
+    }
+    std::shared_ptr<TreeNode> firstChild;
+    std::shared_ptr<TreeNode> secondChild;
+  };
+
+  class Leaf final : public TreeNode, public std::enable_shared_from_this<Leaf> {
+   public:
+    Leaf(Storable* object, int index, InnerNode* parent,
+         geometry::planar::RegularTileShapePtr boundingShape)
+        : object(object), shapeIndexInObject(index) {
+      isLeaf = true;
+      setBoundingShape(std::move(boundingShape));
+      this->parent = parent;
+    }
+    /// Actual object stored (non-owning).
+    Storable* object;
+    /// Index of the shape in the object.
+    int shapeIndexInObject;
+
+    /// Java Comparable<Leaf>.compareTo.
+    int compareTo(const Leaf& other) const {
+      int result = this->object->compareTo(*other.object);
+      if (result == 0) result = shapeIndexInObject - other.shapeIndexInObject;
+      return result;
+    }
+    /// Number of nodes between this leaf and the root (including the root).
+    int distanceToRoot() const;
+  };
+
+  virtual ~ShapeTree() = default;
+  ShapeTree(const ShapeTree&) = delete;
+  ShapeTree& operator=(const ShapeTree&) = delete;
+
+  /// Inserts all shapes of obj into the tree.
+  void insert(Storable& obj);
+
+  /// Removes leaf from the tree.
+  virtual void removeLeaf(Leaf* leaf) = 0;
+
+  /// All leaves in tree order (left-to-right).
+  std::vector<Leaf*> toArray() const;
+
+  /// Removes the given entries from the tree.
+  void remove(const std::vector<LeafPtr>& entries);
+
+  int size() const;
+
+  /// Logs depth statistics of the tree.
+  void statistics(const std::string& message) const;
+
+  const geometry::planar::ShapeBoundingDirections& boundingDirections() const {
+    return boundingDirections_;
+  }
+
+ protected:
+  explicit ShapeTree(const geometry::planar::ShapeBoundingDirections& directions)
+      : boundingDirections_(directions) {}
+
+  ReentrantReadWriteLock& treeLock() const { return treeLock_; }
+
+  /// Inserts shape number index of object; nullptr if the object has no such shape.
+  LeafPtr insert(Storable& object, int index);
+  /// Inserts leaf into the tree (subclass strategy).
+  virtual void insertLeaf(const LeafPtr& leaf) = 0;
+
+  std::vector<Leaf*> toArrayUnlocked() const;
+
+  /// The fixed directions for calculating the tree shapes.
+  const geometry::planar::ShapeBoundingDirections& boundingDirections_;
+  /// Root node, nullptr if the tree is empty.
+  std::shared_ptr<TreeNode> root;
+  /// Number of entries stored in the tree.
+  int leafCount = 0;
+
+ private:
+  mutable ReentrantReadWriteLock treeLock_;
+};
+
+}  // namespace freerouting::datastructures

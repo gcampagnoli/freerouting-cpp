@@ -1,0 +1,6 @@
+/_build/
+/build/
+/build-*/
+/Makefile
+/compile_commands.json
+/_*.log

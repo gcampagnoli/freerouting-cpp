@@ -1,0 +1,241 @@
+#!/bin/sh
+# configure - autoconf-style front end to the CMake build of freerouting-cpp.
+#
+#   ./configure [options] [VAR=value ...]
+#   make && make check && make install
+#
+# The script runs CMake in a separate build directory and writes a Makefile here that forwards
+# the usual targets (all, check, install, uninstall, clean, distclean) to it.
+
+set -e
+
+srcdir=$(cd "$(dirname "$0")" && pwd)
+
+prefix=/usr/local
+exec_prefix=
+bindir=
+datadir=
+docdir=
+builddir=_build
+build_type=Release
+generator=
+enable_cli=ON
+enable_gui=OFF
+enable_tests=OFF
+verbose=OFF
+extra_cmake_args=
+
+usage() {
+  cat <<EOF
+Usage: ./configure [OPTION]... [VAR=VALUE]...
+
+Installation directories:
+  --prefix=PREFIX         install files under PREFIX [/usr/local]
+  --exec-prefix=EPREFIX   install executables under EPREFIX [PREFIX]
+  --bindir=DIR            executables [EPREFIX/bin]
+  --datadir=DIR           read-only data (desktop file) [PREFIX/share]
+  --docdir=DIR            documentation [DATADIR/doc/freerouting_cpp]
+
+Features:
+  --enable-gui            build the gtkmm 4 GUI (needs gtkmm-4.0 >= 4.10) [no]
+  --disable-gui           do not build the GUI
+  --disable-cli           do not build the command line router [build it]
+  --enable-tests          build the unit tests, run them with 'make check' [no]
+  --disable-tests         do not build the unit tests
+
+Build:
+  --build-type=TYPE       CMake build type: Release, Debug, RelWithDebInfo, MinSizeRel [Release]
+  --enable-debug          same as --build-type=Debug
+  --builddir=DIR          CMake build directory [_build]
+  --generator=NAME        CMake generator [Ninja if available, else Unix Makefiles]
+  --enable-verbose-build  show the full compiler command lines
+  --cmake-arg=ARG         pass ARG to CMake unchanged (repeatable)
+  -h, --help              display this help and exit
+
+Some influential environment variables (also accepted as VAR=value arguments):
+  CXX         C++ compiler command (C++20)
+  CXXFLAGS    C++ compiler flags
+  LDFLAGS     linker flags
+  BOOST_ROOT  Boost installation prefix, if not in a standard location
+  PKG_CONFIG  pkg-config command used to find gtkmm
+  CMAKE       cmake command [cmake]
+EOF
+}
+
+die() {
+  echo "configure: error: $*" >&2
+  exit 1
+}
+
+# Quote a value for the shell (single quotes, embedded ones escaped).
+shquote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    *=*) optarg=${arg#*=} ;;
+    *) optarg= ;;
+  esac
+  case "$arg" in
+    -h|--help|--help=*) usage; exit 0 ;;
+    --prefix=*) prefix=$optarg ;;
+    --exec-prefix=*) exec_prefix=$optarg ;;
+    --bindir=*) bindir=$optarg ;;
+    --datadir=*) datadir=$optarg ;;
+    --docdir=*) docdir=$optarg ;;
+    --builddir=*) builddir=$optarg ;;
+    --build-type=*) build_type=$optarg ;;
+    --generator=*) generator=$optarg ;;
+    --enable-debug) build_type=Debug ;;
+    --disable-debug) build_type=Release ;;
+    --enable-gui|--enable-gui=yes) enable_gui=ON ;;
+    --disable-gui|--enable-gui=no) enable_gui=OFF ;;
+    --enable-cli|--enable-cli=yes) enable_cli=ON ;;
+    --disable-cli|--enable-cli=no) enable_cli=OFF ;;
+    --enable-tests|--enable-tests=yes) enable_tests=ON ;;
+    --disable-tests|--enable-tests=no) enable_tests=OFF ;;
+    --enable-verbose-build) verbose=ON ;;
+    --disable-verbose-build) verbose=OFF ;;
+    --cmake-arg=*) extra_cmake_args="$extra_cmake_args $(shquote "$optarg")" ;;
+    # Accepted for compatibility with distribution tooling; CMake decides these itself.
+    --build=*|--host=*|--target=*|--libdir=*|--libexecdir=*|--sysconfdir=*|--localstatedir=*|\
+    --includedir=*|--mandir=*|--infodir=*|--sbindir=*|--sharedstatedir=*|--runstatedir=*|\
+    --oldincludedir=*|--localedir=*|--htmldir=*|--dvidir=*|--pdfdir=*|--psdir=*|\
+    --disable-dependency-tracking|--enable-dependency-tracking|--disable-silent-rules|\
+    --enable-silent-rules|--disable-option-checking|--disable-static|--enable-shared|\
+    --with-sysroot=*|-q|--quiet|--silent|--no-create|--no-recursion|--cache-file=*|-C)
+      ;;
+    [A-Za-z_]*=*)
+      var=${arg%%=*}
+      case "$var" in
+        CXX|CXXFLAGS|LDFLAGS|CPPFLAGS|BOOST_ROOT|PKG_CONFIG|PKG_CONFIG_PATH|CMAKE)
+          eval "$var=\$optarg"
+          export "$var"
+          ;;
+        *) die "unknown variable '$var'" ;;
+      esac
+      ;;
+    *) die "unrecognized option '$arg' (try --help)" ;;
+  esac
+done
+
+case "$build_type" in
+  Release|Debug|RelWithDebInfo|MinSizeRel) ;;
+  *) die "unknown build type '$build_type'" ;;
+esac
+
+: "${CMAKE:=cmake}"
+command -v "$CMAKE" >/dev/null 2>&1 || die "cmake not found (set CMAKE=...)"
+cmake_version=$("$CMAKE" --version | sed -n 's/^cmake version \([0-9.]*\).*/\1/p')
+echo "checking for cmake... $CMAKE ($cmake_version)"
+
+if [ -z "$generator" ]; then
+  if command -v ninja >/dev/null 2>&1 || command -v ninja-build >/dev/null 2>&1; then
+    generator=Ninja
+  else
+    generator="Unix Makefiles"
+  fi
+fi
+echo "checking for build tool... $generator"
+
+if [ "$enable_gui" = ON ]; then
+  : "${PKG_CONFIG:=pkg-config}"
+  command -v "$PKG_CONFIG" >/dev/null 2>&1 || die "--enable-gui needs pkg-config (set PKG_CONFIG=...)"
+  printf 'checking for gtkmm-4.0 >= 4.10... '
+  if "$PKG_CONFIG" --atleast-version=4.10 gtkmm-4.0; then
+    "$PKG_CONFIG" --modversion gtkmm-4.0
+  else
+    echo no
+    die "gtkmm-4.0 >= 4.10 not found; install it or use --disable-gui"
+  fi
+  export PKG_CONFIG
+fi
+
+[ -n "$exec_prefix" ] || exec_prefix=$prefix
+[ -n "$bindir" ] || bindir=$exec_prefix/bin
+[ -n "$datadir" ] || datadir=$prefix/share
+[ -n "$docdir" ] || docdir=$datadir/doc/freerouting_cpp
+
+case "$builddir" in
+  /*|[A-Za-z]:*) abs_builddir=$builddir ;;
+  *) abs_builddir=$srcdir/$builddir ;;
+esac
+
+# A build directory configured with another generator cannot be reused.
+if [ -f "$abs_builddir/CMakeCache.txt" ]; then
+  old_generator=$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "$abs_builddir/CMakeCache.txt")
+  if [ -n "$old_generator" ] && [ "$old_generator" != "$generator" ]; then
+    die "$builddir was configured with '$old_generator'; remove it or use --builddir"
+  fi
+fi
+
+mkdir -p "$abs_builddir"
+
+set -- \
+  -S "$srcdir" -B "$abs_builddir" -G "$generator" \
+  "-DCMAKE_BUILD_TYPE=$build_type" \
+  "-DCMAKE_INSTALL_PREFIX=$prefix" \
+  "-DCMAKE_INSTALL_BINDIR=$bindir" \
+  "-DCMAKE_INSTALL_DATADIR=$datadir" \
+  "-DCMAKE_INSTALL_DOCDIR=$docdir" \
+  "-DCMAKE_VERBOSE_MAKEFILE=$verbose" \
+  "-DFREEROUTING_BUILD_CLI=$enable_cli" \
+  "-DFREEROUTING_BUILD_GUI=$enable_gui" \
+  "-DFREEROUTING_BUILD_TESTS=$enable_tests"
+[ -z "$CXX" ] || set -- "$@" "-DCMAKE_CXX_COMPILER=$CXX"
+[ -z "$CXXFLAGS$CPPFLAGS" ] || set -- "$@" "-DCMAKE_CXX_FLAGS=$CPPFLAGS $CXXFLAGS"
+[ -z "$LDFLAGS" ] || set -- "$@" "-DCMAKE_EXE_LINKER_FLAGS=$LDFLAGS"
+[ -z "$BOOST_ROOT" ] || set -- "$@" "-DBOOST_ROOT=$BOOST_ROOT"
+eval "set -- \"\$@\" $extra_cmake_args"
+
+echo "running $CMAKE $*"
+"$CMAKE" "$@" || die "cmake failed; see $builddir/CMakeFiles/CMakeConfigureLog.yaml"
+
+q_cmake=$(shquote "$CMAKE")
+q_builddir=$(shquote "$abs_builddir")
+
+cat > "$srcdir/Makefile" <<EOF
+# Generated by ./configure; forwards to the CMake build in $builddir.
+CMAKE = $q_cmake
+BUILDDIR = $q_builddir
+JOBS ?=
+
+.PHONY: all check test install install-strip uninstall clean distclean
+
+all:
+	\$(CMAKE) --build \$(BUILDDIR) \$(if \$(JOBS),--parallel \$(JOBS))
+
+check test: all
+	@if [ "$enable_tests" != ON ]; then echo "tests disabled; rerun ./configure --enable-tests" >&2; exit 1; fi
+	cd \$(BUILDDIR) && ctest --output-on-failure
+
+install: all
+	DESTDIR="\$(DESTDIR)" \$(CMAKE) --install \$(BUILDDIR)
+
+install-strip: all
+	DESTDIR="\$(DESTDIR)" \$(CMAKE) --install \$(BUILDDIR) --strip
+
+uninstall:
+	@if [ ! -f \$(BUILDDIR)/install_manifest.txt ]; then echo "nothing installed from this build" >&2; exit 1; fi
+	while IFS= read -r f; do rm -f "\$\$f"; done < \$(BUILDDIR)/install_manifest.txt
+
+clean:
+	\$(CMAKE) --build \$(BUILDDIR) --target clean
+
+distclean:
+	rm -rf \$(BUILDDIR) Makefile
+EOF
+
+cat <<EOF
+
+freerouting-cpp configured:
+  build type:      $build_type
+  build directory: $builddir ($generator)
+  prefix:          $prefix
+  command line:    $enable_cli
+  GUI (gtkmm 4):   $enable_gui
+  unit tests:      $enable_tests
+
+Now run 'make', then 'make install' (DESTDIR is honoured).
+EOF

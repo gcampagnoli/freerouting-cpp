@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Freerouting
+GenericName=PCB autorouter
+Comment=Autorouter for printed circuit boards (Specctra DSN/SES)
+Exec=freerouting_gui
+Icon=applications-engineering
+Terminal=false
+Categories=Development;Electronics;Engineering;
