@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/pipeline/RoutingFallback.hpp"
 
 #include "freerouting/autoroute/DesignBlocks.hpp"
@@ -256,7 +257,7 @@ int RetryNeighbourhood::ripNearOpenPins(BasicBoard& board, int attempt) {
     auto box = pin->boundingBox()->offset(r);
     for (int layer = 0; layer < board.getLayerCount(); layer++) {
       for (auto* object : board.overlappingObjects(*box, layer)) {
-        auto* item = dynamic_cast<Item*>(object);
+        auto* item = fastCast<Item>(object);
         if (item == nullptr) continue;
         if (dynamic_cast<board::model::items::Trace*>(item) == nullptr &&
             dynamic_cast<board::model::items::Via*>(item) == nullptr) {

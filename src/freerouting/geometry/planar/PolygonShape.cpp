@@ -266,7 +266,7 @@ RegularTileShapePtr PolygonShape::boundingShapeImpl(const ShapeBoundingDirection
 }
 
 IntBoxPtr PolygonShape::boundingBox() const {
-  std::call_once(boxOnce_, [this] {
+  datastructures::callOnce(boxOnce_, [this] {
     double llx = INT_MAX;
     double lly = INT_MAX;
     double urx = INT_MIN;
@@ -286,7 +286,7 @@ IntBoxPtr PolygonShape::boundingBox() const {
 }
 
 IntOctagonPtr PolygonShape::boundingOctagon() const {
-  std::call_once(octOnce_, [this] {
+  datastructures::callOnce(octOnce_, [this] {
     double lx = INT_MAX;
     double ly = INT_MAX;
     double rx = INT_MIN;

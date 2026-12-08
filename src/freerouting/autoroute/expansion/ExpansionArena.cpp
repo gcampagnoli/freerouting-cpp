@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/expansion/ExpansionArena.hpp"
 
 #include "freerouting/autoroute/expansion/ExpansionDoor.hpp"
@@ -67,7 +68,7 @@ void ExpansionArena::removeRootProvider(const void* key) { rootProviders_.erase(
 void ExpansionArena::collect() {
   Marker marker;
   for (const ExpansionRoomPtr& room : rooms_) {
-    auto* completeRoom = dynamic_cast<CompleteFreeSpaceExpansionRoom*>(room.get());
+    auto* completeRoom = fastCast<CompleteFreeSpaceExpansionRoom>(room.get());
     if (completeRoom != nullptr && completeRoom->isInTree()) {
       marker.markRoom(room.get());
     }

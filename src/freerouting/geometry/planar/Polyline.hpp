@@ -1,6 +1,7 @@
 #pragma once
 // Port of app.freerouting.geometry.planar.Polyline
 
+#include "freerouting/datastructures/OnceFlag.hpp"
 #include "freerouting/geometry/planar/FloatPoint.hpp"
 #include "freerouting/geometry/planar/LineSegment.hpp"
 #include "freerouting/geometry/planar/PlanarFwd.hpp"
@@ -110,11 +111,11 @@ class Polyline : public std::enable_shared_from_this<Polyline> {
   // Lazily computed caches (Java transient fields), each filled once, thread-safely.
   // initialFloatCorners_ holds the corners Java precalculates in the Line[] constructor.
   std::vector<std::optional<FloatPoint>> initialFloatCorners_;
-  mutable std::once_flag floatCornersOnce_;
+  mutable datastructures::OnceFlag floatCornersOnce_;
   mutable std::vector<FloatPoint> precalculatedFloatCorners_;
-  mutable std::once_flag cornersOnce_;
+  mutable datastructures::OnceFlag cornersOnce_;
   mutable std::vector<PointPtr> precalculatedCorners_;
-  mutable std::once_flag boxOnce_;
+  mutable datastructures::OnceFlag boxOnce_;
   mutable IntBoxPtr precalculatedBoundingBox_;
 };
 

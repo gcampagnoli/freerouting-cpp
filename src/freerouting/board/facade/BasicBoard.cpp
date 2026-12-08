@@ -1,6 +1,7 @@
 ﻿// Port of app.freerouting.board.facade.BasicBoard, BoardItemRepository,
 // BoardConnectivityQueries and BoardSnapshotManager.
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/facade/BasicBoard.hpp"
 
 #include "freerouting/board/actions/ItemSelectionFilter.hpp"
@@ -1061,7 +1062,7 @@ BasicBoard::ItemSet BasicBoard::overlappingItems(const Area& area, int layer) {
   ItemSet result;
   for (const auto& tile : area.splitToConvex()) {
     for (searchtree::SearchTreeObject* overlap : overlappingObjects(*tile, layer)) {
-      if (auto* item = dynamic_cast<Item*>(overlap)) result.insert(item);
+      if (auto* item = fastCast<Item>(overlap)) result.insert(item);
     }
   }
   return result;
@@ -1098,7 +1099,7 @@ bool BasicBoard::checkTraceShape(const TileShapePtr& shape, int layer,
   defaultTree.overlappingTreeEntriesWithClearance(shape.get(), layer, {}, clearanceClassIndex,
                                                   treeEntries);
   for (const auto& currentTreeEntry : treeEntries) {
-    auto* currentItem = dynamic_cast<Item*>(currentTreeEntry.object);
+    auto* currentItem = fastCast<Item>(currentTreeEntry.object);
     if (currentItem == nullptr) continue;
     if (contactPins != nullptr) {
       auto* asPin = dynamic_cast<Pin*>(currentItem);
@@ -1159,7 +1160,7 @@ BasicBoard::ItemSet BasicBoard::pickItems(const PointPtr& location, int layer,
   IntBoxPtr pointShape = TileShape::getInstance(*location);
   ItemSet result;
   for (searchtree::SearchTreeObject* currentObject : overlappingObjects(*pointShape, layer)) {
-    auto* item = dynamic_cast<Item*>(currentObject);
+    auto* item = fastCast<Item>(currentObject);
     if (item != nullptr && (filter == nullptr || item->isSelectedByFilter(*filter))) {
       result.insert(item);
     }
@@ -1226,7 +1227,7 @@ void BasicBoard::applyUndoRedoSideEffects(
     const datastructures::UndoableObjects::ObjectList& restoredObjects,
     std::set<int>* changedNets) {
   for (const auto& object : cancelledObjects) {
-    auto* currentItem = dynamic_cast<Item*>(object.get());
+    auto* currentItem = fastCast<Item>(object.get());
     searchTreeManager->remove(*currentItem);
     bury(*currentItem);
     routingLedger().noteRemoved(*currentItem);
@@ -1240,7 +1241,7 @@ void BasicBoard::applyUndoRedoSideEffects(
     }
   }
   for (const auto& object : restoredObjects) {
-    auto* currentItem = dynamic_cast<Item*>(object.get());
+    auto* currentItem = fastCast<Item>(object.get());
     currentItem->board = this;
     searchTreeManager->insert(*currentItem);
     routingLedger().noteInserted(*currentItem);

@@ -1,5 +1,6 @@
 // Implementation of app.freerouting.autoroute.drill.{ExpansionDrill, DrillPage, DrillPageArray}
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/drill/DrillPage.hpp"
 #include "freerouting/autoroute/drill/DrillPageArray.hpp"
 #include "freerouting/autoroute/drill/ExpansionDrill.hpp"
@@ -184,7 +185,7 @@ const std::vector<ExpansionDrillPtr>& DrillPage::getDrills(maze::AutorouteEngine
     bool planeNet = net != nullptr && net->containsPlane();
     std::vector<Pin*> planePins;
     for (const auto& currentEntry : overlaps) {
-      auto* currentItem = dynamic_cast<Item*>(currentEntry.object);
+      auto* currentItem = fastCast<Item>(currentEntry.object);
       if (currentItem == nullptr) {
         continue;
       }

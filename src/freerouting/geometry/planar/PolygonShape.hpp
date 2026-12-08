@@ -1,6 +1,7 @@
 #pragma once
 // Port of app.freerouting.geometry.planar.PolygonShape
 
+#include "freerouting/datastructures/OnceFlag.hpp"
 #include "freerouting/geometry/planar/PolylineShape.hpp"
 
 #include <mutex>
@@ -110,9 +111,9 @@ class PolygonShape final : public PolylineShape {
   };
   DivisionPoint divisionPoint(int concaveCornerNo) const;
 
-  mutable std::once_flag boxOnce_;
+  mutable datastructures::OnceFlag boxOnce_;
   mutable IntBoxPtr precalculatedBoundingBox_;
-  mutable std::once_flag octOnce_;
+  mutable datastructures::OnceFlag octOnce_;
   mutable IntOctagonPtr precalculatedBoundingOctagon_;
   mutable std::mutex convexMutex_;
   mutable std::optional<std::vector<TileShapePtr>> precalculatedConvexPieces_;

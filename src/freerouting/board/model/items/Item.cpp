@@ -2,6 +2,7 @@
 //
 // getAutorouteInfo is defined with the autoroute package (ItemAutorouteInfo).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/model/items/Item.hpp"
 
 #include "freerouting/board/actions/ItemSelectionFilter.hpp"
@@ -50,7 +51,7 @@ Item::Item(std::vector<int> netNumbers, int clearanceClassIndex, int id, int com
 Item::~Item() = default;
 
 int Item::compareTo(const datastructures::ComparableObject& other) const {
-  auto* item = dynamic_cast<const Item*>(&other);
+  auto* item = fastCast<const Item>(&other);
   return item != nullptr ? item->id_ - id_ : 1;
 }
 
@@ -342,7 +343,7 @@ std::vector<drc::ClearanceViolation> Item::clearanceViolations() {
         drcTree.overlappingTreeEntriesWithClearance(currentTileShape.get(), layer, {},
                                                     clearanceClassIndex_, this, exactThis);
     for (const auto& currentEntry : currentOverlappingItems) {
-      auto* currentItem = dynamic_cast<Item*>(currentEntry.object);
+      auto* currentItem = fastCast<Item>(currentEntry.object);
       if (currentItem == nullptr || currentItem == this) continue;
       auto* otherTrace = dynamic_cast<Trace*>(currentItem);
       auto* otherPin = dynamic_cast<Pin*>(currentItem);
@@ -562,7 +563,7 @@ ItemSet Item::getAllContacts() {
     if (!shape) continue;
     for (searchtree::SearchTreeObject* currentObject :
          board->overlappingObjects(*shape, shapeLayer(i))) {
-      auto* currentItem = dynamic_cast<Item*>(currentObject);
+      auto* currentItem = fastCast<Item>(currentObject);
       if (currentItem != nullptr && currentItem != this && currentItem->isConnectableType() &&
           currentItem->sharesNet(*this)) {
         result.insert(currentItem);
@@ -580,7 +581,7 @@ ItemSet Item::getAllContacts(int layer) {
     TileShapePtr shape = getTileShape(i);
     if (!shape) continue;
     for (searchtree::SearchTreeObject* currentObject : board->overlappingObjects(*shape, layer)) {
-      auto* currentItem = dynamic_cast<Item*>(currentObject);
+      auto* currentItem = fastCast<Item>(currentObject);
       if (currentItem != nullptr && currentItem != this && currentItem->isConnectableType() &&
           currentItem->sharesNet(*this)) {
         result.insert(currentItem);

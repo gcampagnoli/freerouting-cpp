@@ -13,6 +13,7 @@ namespace freerouting::geometry::planar {
 /// Abstract class with functions for convex shapes whose borders consist of straight lines.
 class TileShape : public PolylineShape, public virtual ConvexShape {
  public:
+  const TileShape* asTileShape() const override { return this; }
   /// Creates a normalised TileShape from an array of lines (the shape lies on the right of all).
   static TileShapePtr getInstance(const std::vector<LinePtr>& lines);
   /// Creates a TileShape from the corners of a convex polygon (counterclockwise).

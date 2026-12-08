@@ -78,6 +78,9 @@ class Item : public searchtree::SearchTreeObject,
   Item(const Item&) = delete;
   Item& operator=(const Item&) = delete;
 
+  Item* asItem() override { return this; }
+  const Item* asItem() const override { return this; }
+
   /// The board this item is on (Java transient field).
   facade::BasicBoard* board;
   /// The smallest clearance found by clearanceViolations (-1 if none).

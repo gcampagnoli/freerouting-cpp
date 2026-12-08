@@ -1,6 +1,7 @@
 #pragma once
 // Port of app.freerouting.geometry.planar.Line
 
+#include "freerouting/datastructures/OnceFlag.hpp"
 #include "freerouting/datastructures/Signum.hpp"
 #include "freerouting/geometry/planar/FloatPoint.hpp"
 #include "freerouting/geometry/planar/PlanarFwd.hpp"
@@ -119,7 +120,7 @@ class Line : public std::enable_shared_from_this<Line> {
   explicit Line(Support s);
   // Direction cache: preset by some constructors, otherwise filled once (thread-safely) by
   // direction().
-  mutable std::once_flag dirOnce_;
+  mutable datastructures::OnceFlag dirOnce_;
   mutable DirectionPtr dir_;
 };
 

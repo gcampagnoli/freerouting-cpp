@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/pipeline/BatchAutorouter.hpp"
 
 #include "freerouting/autoroute/DesignBlocks.hpp"
@@ -520,7 +521,7 @@ int AutoroutePassRunner::ripInCorridors(int netNo, int failedNetNo) {
     if (airline.net == nullptr || airline.net->netNumber != failedNetNo) continue;
     IntBoxPtr corridor = LastMileBlockerRipup::corridor(airline.fromCorner, airline.toCorner);
     for (auto* object : board.overlappingObjects(*corridor, -1)) {
-      auto* item = dynamic_cast<Item*>(object);
+      auto* item = fastCast<Item>(object);
       if (item != nullptr && item->containsNet(netNo) && LastMileBlockerRipup::isRemovableBlocker(*item, failedNetNo)) {
         inTheWay.insert(item);
       }

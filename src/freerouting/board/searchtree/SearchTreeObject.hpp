@@ -20,6 +20,9 @@ class SearchTreeObject : public virtual datastructures::ShapeTree::Storable {
   virtual int shapeLayer(int index) const = 0;
   /// Unique id of the object.
   virtual int getId() const = 0;
+
+  SearchTreeObject* asSearchTreeObject() override { return this; }
+  const SearchTreeObject* asSearchTreeObject() const override { return this; }
 };
 
 }  // namespace freerouting::board::searchtree

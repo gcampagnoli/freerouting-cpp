@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/io/specctra/parser/Library.hpp"
 
 #include "freerouting/board/facade/RoutingBoard.hpp"
@@ -173,7 +174,7 @@ bool Library::readPadstackScope(IJFlexScanner& scanner, const LayerStructure& la
       if (!convexPieces.empty()) {
         for (const planar::TileShapePtr& piece : convexPieces) {
           planar::ConvexShapePtr convexPiece = piece;
-          if (dynamic_cast<const planar::Simplex*>(piece.get()) != nullptr) {
+          if (fastCast<const planar::Simplex>(piece.get()) != nullptr) {
             convexPiece = piece->simplify();
           }
           pieces.push_back(convexPiece);
@@ -190,7 +191,7 @@ bool Library::readPadstackScope(IJFlexScanner& scanner, const LayerStructure& la
           logger::warn("Library.read_padstack_scope: convex shape expected" + at(scanner));
         }
         planar::ConvexShapePtr fallbackShape = (fallback && !fallback->empty()) ? (*fallback)[0] : nullptr;
-        if (fallbackShape != nullptr && dynamic_cast<const planar::Simplex*>(fallbackShape.get()) != nullptr) {
+        if (fallbackShape != nullptr && fastCast<const planar::Simplex>(fallbackShape.get()) != nullptr) {
           fallbackShape = (*fallback)[0]->simplify();
         }
         if (fallbackShape != nullptr) {

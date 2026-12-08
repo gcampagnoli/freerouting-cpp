@@ -12,6 +12,7 @@ namespace freerouting::geometry::planar {
 /// Orthogonal rectangle in the plane with integer coordinates.
 class IntBox final : public RegularTileShape {
  public:
+  const IntBox* asIntBox() const override { return this; }
   /// Standard implementation of an empty box.
   static const IntBoxPtr& EMPTY();
 

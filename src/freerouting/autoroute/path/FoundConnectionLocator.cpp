@@ -1,6 +1,7 @@
 // Port of app.freerouting.autoroute.path.FoundConnectionLocator, FoundConnectionLocator45Degree
 // and FoundConnectionLocatorAnyAngle.
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/path/FoundConnectionLocator.hpp"
 
 #include "freerouting/autoroute/drill/ExpansionDrill.hpp"
@@ -159,7 +160,7 @@ FloatPoint fortyfiveDegreeCorner(const FloatPoint& fromPoint, const FloatPoint& 
   return FloatPoint(x, y);
 }
 
-Item* treeEntryItem(const ShapeSearchTree::TreeEntry& entry) { return dynamic_cast<Item*>(entry.object); }
+Item* treeEntryItem(const ShapeSearchTree::TreeEntry& entry) { return fastCast<Item>(entry.object); }
 
 bool endBlockedByUnshovableCopper(board::facade::BasicBoard& board, const TileShape& shape, int layer,
                                   int netNumber, int clearanceClassIndex) {

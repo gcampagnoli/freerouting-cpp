@@ -1,5 +1,6 @@
 // Port of app.freerouting.autoroute.expansion.SortedRoomNeighbours
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/expansion/SortedRoomNeighbours.hpp"
 
 #include "freerouting/autoroute/ItemAutorouteInfo.hpp"
@@ -186,8 +187,8 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
   autorouteSearchTree.overlappingTreeEntries(roomShape.get(), room.getLayer(), overlappingObjects);
   std::stable_sort(overlappingObjects.begin(), overlappingObjects.end(),
                    [](const ShapeTree::TreeEntry& e1, const ShapeTree::TreeEntry& e2) {
-                     int idDiff = dynamic_cast<SearchTreeObject*>(e1.object)->getId() -
-                                  dynamic_cast<SearchTreeObject*>(e2.object)->getId();
+                     int idDiff = fastCast<SearchTreeObject>(e1.object)->getId() -
+                                  fastCast<SearchTreeObject>(e2.object)->getId();
                      if (idDiff != 0) {
                        return idDiff < 0;
                      }
@@ -195,7 +196,7 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
                    });
   bool roomIsIncomplete = dynamic_cast<IncompleteFreeSpaceExpansionRoom*>(&room) != nullptr;
   for (const ShapeTree::TreeEntry& currentEntry : overlappingObjects) {
-    auto* currentObject = dynamic_cast<SearchTreeObject*>(currentEntry.object);
+    auto* currentObject = fastCast<SearchTreeObject>(currentEntry.object);
     if (sameObject(currentObject, &room)) {
       continue;
     }
@@ -209,7 +210,7 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
     int dimension = intersection->dimension();
     if (dimension > 1) {
       auto* obstacleRoom = dynamic_cast<ObstacleExpansionRoom*>(completedRoom.get());
-      auto* currentItem = dynamic_cast<Item*>(currentObject);
+      auto* currentItem = fastCast<Item>(currentObject);
       if (obstacleRoom != nullptr && currentItem != nullptr) {
         if (currentItem->isRoutable()) {
           ItemAutorouteInfo& itemInfo = currentItem->getAutorouteInfo();
@@ -238,7 +239,7 @@ std::unique_ptr<Neighbours> calculateNeighbours(ExpansionRoom& room, int netNumb
       ExpansionRoomPtr neighbourRoom;
       if (auto* targetExpansionRoom = dynamic_cast<ExpansionRoom*>(currentObject)) {
         neighbourRoom = targetExpansionRoom->shared_from_this();
-      } else if (auto* currentItem = dynamic_cast<Item*>(currentObject)) {
+      } else if (auto* currentItem = fastCast<Item>(currentObject)) {
         if (currentItem->isRoutable()) {
           ItemAutorouteInfo& itemInfo = currentItem->getAutorouteInfo();
           neighbourRoom = itemInfo.getExpansionRoom(currentEntry.shapeIndexInObject, autorouteSearchTree);
@@ -311,7 +312,7 @@ void calculateTargetDoors(CompleteFreeSpaceExpansionRoom& room,
     room.setNetDependent();
   }
   for (const ShapeTree::TreeEntry& currentEntry : ownNetObjects) {
-    auto* currentItem = dynamic_cast<Item*>(currentEntry.object);
+    auto* currentItem = fastCast<Item>(currentEntry.object);
     if (currentItem != nullptr && currentItem->isConnectableType()) {
       if (currentItem->containsNet(autorouteEngine.getNetNumber())) {
         planar::TileShapePtr currentConnectionShape = currentItem->getTraceConnectionShape(
@@ -418,7 +419,7 @@ void Neighbours::calculateNewIncompleteRooms(maze::AutorouteEngine& autorouteEng
             planar::IntPointPtr cutLineEnd = nextNeighbour->firstCorner()->toFloat().round();
             auto cutLine = std::make_shared<planar::Line>(*cutLineStart, *cutLineEnd);
             planar::TileShapePtr cutHalfPlane = planar::TileShape::getInstance(cutLine);
-            auto* completeFreeRoom = dynamic_cast<CompleteFreeSpaceExpansionRoom*>(completedRoom.get());
+            auto* completeFreeRoom = fastCast<CompleteFreeSpaceExpansionRoom>(completedRoom.get());
             if (completeFreeRoom == nullptr) throw std::bad_cast();  // Java ClassCastException
             completeFreeRoom->setShape(completedRoom->getShape()->intersection(*cutHalfPlane));
             cornerCutOff = incompleteRoom->getContainedShape()->sideOf(*cutLine) == planar::Side::ON_THE_LEFT;
@@ -527,7 +528,7 @@ std::shared_ptr<CompleteExpansionRoom> SortedRoomNeighbours::calculate(Expansion
           "unexpected dimension for smoothened_shape");
     }
   }
-  if (auto* freeRoom = dynamic_cast<CompleteFreeSpaceExpansionRoom*>(result.get())) {
+  if (auto* freeRoom = fastCast<CompleteFreeSpaceExpansionRoom>(result.get())) {
     calculateTargetDoors(*freeRoom, roomNeighbours->ownNetObjects, autorouteEngine);
   }
   return result;

@@ -1,5 +1,6 @@
 // Port of app.freerouting.board.optimize.ShoveCheckCache
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/optimize/ShoveCheckCache.hpp"
 
 #include "freerouting/board/facade/RoutingBoard.hpp"
@@ -52,7 +53,7 @@ int arraysHashCode(const std::vector<int>& a) {
 }
 
 bool integerSimplex(const TileShape& shape) {
-  auto* s = dynamic_cast<const Simplex*>(&shape);
+  auto* s = fastCast<const Simplex>(&shape);
   if (s == nullptr) return false;
   int n = s->borderLineCount();
   // Line end points are always IntPoints in the port.
@@ -65,7 +66,7 @@ ShoveCheckCache::Key::Key(const TileShape& shape, const model::structure::ShapeE
                           const Direction* dir, int layer, const std::vector<int>* nets,
                           int clearanceClass, int depth, int viaDepth, int springOverDepth,
                           bool timed) {
-  if (auto* o = dynamic_cast<const IntOctagon*>(&shape)) {
+  if (auto* o = fastCast<const IntOctagon>(&shape)) {
     kind_ = 1;
     lineCount_ = 0;
     coords_ = {o->leftX,
@@ -76,7 +77,7 @@ ShoveCheckCache::Key::Key(const TileShape& shape, const model::structure::ShapeE
                o->lowerRightDiagonalX,
                o->lowerLeftDiagonalX,
                o->upperRightDiagonalX};
-  } else if (auto* b = dynamic_cast<const IntBox*>(&shape)) {
+  } else if (auto* b = fastCast<const IntBox>(&shape)) {
     kind_ = 2;
     lineCount_ = 0;
     coords_ = {b->ll->x, b->ll->y, b->ur->x, b->ur->y};
@@ -193,8 +194,8 @@ void ShoveCheckCache::reset(facade::RoutingBoard& board, int64_t contentStamp) {
 
 bool ShoveCheckCache::supported(const TileShape& shape, const Direction* dir,
                                 const std::vector<int>* nets) {
-  return (dynamic_cast<const IntOctagon*>(&shape) != nullptr ||
-          dynamic_cast<const IntBox*>(&shape) != nullptr || integerSimplex(shape)) &&
+  return (fastCast<const IntOctagon>(&shape) != nullptr ||
+          fastCast<const IntBox>(&shape) != nullptr || integerSimplex(shape)) &&
          (dir == nullptr || dynamic_cast<const IntDirection*>(dir) != nullptr) &&
          (nets == nullptr || nets->size() <= 2);
 }

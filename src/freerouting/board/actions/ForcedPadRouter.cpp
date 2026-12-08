@@ -1,5 +1,6 @@
 ﻿// Port of app.freerouting.board.actions.ForcedPadRouter
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/actions/ForcedPadRouter.hpp"
 
 #include "freerouting/board/actions/DrillItemMover.hpp"
@@ -200,7 +201,7 @@ ForcedPadRouter::CheckDrillResult ForcedPadRouter::checkForcedPad(
     return CheckDrillResult::NOT_DRILLABLE;
   }
   optimize::TraceShover shoveTraceAlgo(board_);
-  const bool isOrthogonalMode = dynamic_cast<const IntBox*>(padShape.get()) != nullptr;
+  const bool isOrthogonalMode = fastCast<const IntBox>(padShape.get()) != nullptr;
   for (;;) {
     std::shared_ptr<PolylineTrace> currentSubstituteTrace = shapeEntries.nextSubstituteTracePiece();
     if (!currentSubstituteTrace) break;
@@ -265,7 +266,7 @@ bool ForcedPadRouter::forcedPad(const TileShapePtr& padShape, const ShapeEntrySi
   }
   bool tailsExistBefore = board_.containsTraceTails(obstacles, netNumbers);
   shapeEntries.cutoutTraces(obstacles);
-  const bool isOrthogonalMode = dynamic_cast<const IntBox*>(padShape.get()) != nullptr;
+  const bool isOrthogonalMode = fastCast<const IntBox>(padShape.get()) != nullptr;
   optimize::TraceShover shoveTraceAlgo(board_);
   for (;;) {
     std::shared_ptr<PolylineTrace> currentSubstituteTrace = shapeEntries.nextSubstituteTracePiece();

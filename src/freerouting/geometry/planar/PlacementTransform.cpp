@@ -1,4 +1,5 @@
 // Port of app.freerouting.geometry.planar.PlacementTransform
+#include "freerouting/FastCast.hpp"
 #include "freerouting/geometry/planar/PlacementTransform.hpp"
 
 #include "freerouting/geometry/planar/Circle.hpp"
@@ -57,7 +58,7 @@ ShapePtr PlacementTransform::shape(const ShapePtr& shape, const FloatPoint& offs
   for (size_t i = 0; i < n; i++) {
     placed[mirrored_ ? n - 1 - i : i] = padPoint(corners[i], offset, pinRotation).round();
   }
-  if (dynamic_cast<const TileShape*>(shape.get())) {
+  if (fastCast<const TileShape>(shape.get())) {
     // Java Arrays.stream(placed).distinct(): first occurrences, by Point.equals.
     std::vector<PointPtr> unique;
     for (const auto& p : placed) {

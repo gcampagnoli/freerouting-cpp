@@ -6,6 +6,7 @@
 // "board instanceof RoutingBoard" goes through the BasicBoard hooks asRoutingBoard(),
 // normalizeClipShape() and joinChangedArea().
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/model/trace/PolylineTrace.hpp"
 
 #include "freerouting/board/facade/BasicBoard.hpp"
@@ -381,7 +382,7 @@ std::list<PolylineTrace*> PolylineTrace::split(const IntOctagon* clipShape) {
     while (it < overlappingTreeEntries.size()) {
       if (!isOnTheBoard()) return result;
       datastructures::ShapeTree::TreeEntry foundEntry = overlappingTreeEntries[it++];
-      auto* foundItem = dynamic_cast<Item*>(foundEntry.object);
+      auto* foundItem = fastCast<Item>(foundEntry.object);
       if (foundItem == nullptr) continue;
       if (foundItem == this) {
         if (foundEntry.shapeIndexInObject >= i - 1 && foundEntry.shapeIndexInObject <= i + 1) {

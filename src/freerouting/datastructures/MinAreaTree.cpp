@@ -1,4 +1,5 @@
 // Port of app.freerouting.datastructures.MinAreaTree
+#include "freerouting/FastCast.hpp"
 #include "freerouting/datastructures/MinAreaTree.hpp"
 
 #include "freerouting/geometry/planar/IntOctagon.hpp"
@@ -80,7 +81,7 @@ void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
     ~Release() { pool.release(stack); }
   } release{pool, stack};
   stack.push_back(this->root.get());
-  const auto* octagon = dynamic_cast<const geometry::planar::IntOctagon*>(&shape);
+  const auto* octagon = fastCast<const geometry::planar::IntOctagon>(&shape);
   while (!stack.empty()) {
     TreeNode* currentNode = stack.back();
     stack.pop_back();

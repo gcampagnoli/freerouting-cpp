@@ -2,6 +2,7 @@
 // app.freerouting.autoroute.expansion.{FreeSpaceExpansionRoom, IncompleteFreeSpaceExpansionRoom,
 // CompleteFreeSpaceExpansionRoom, ObstacleExpansionRoom, ExpansionDoor, TargetItemExpansionDoor}
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/ItemAutorouteInfo.hpp"
 #include "freerouting/autoroute/expansion/ExpansionArena.hpp"
 #include "freerouting/autoroute/expansion/ExpansionDoor.hpp"
@@ -107,7 +108,7 @@ void CompleteFreeSpaceExpansionRoom::setSearchTreeEntries(
 
 int CompleteFreeSpaceExpansionRoom::compareTo(const datastructures::ComparableObject& other) const {
   if (dynamic_cast<const FreeSpaceExpansionRoom*>(&other) != nullptr) {
-    auto* otherRoom = dynamic_cast<const CompleteFreeSpaceExpansionRoom*>(&other);
+    auto* otherRoom = fastCast<const CompleteFreeSpaceExpansionRoom>(&other);
     if (otherRoom == nullptr) {
       throw std::bad_cast();  // Java ClassCastException
     }
@@ -147,7 +148,7 @@ void CompleteFreeSpaceExpansionRoom::calculateTargetDoors(
     const datastructures::ShapeTree::TreeEntry& ownNetObject, int netNumber,
     board::searchtree::ShapeSearchTree& autorouteSearchTree) {
   this->setNetDependent();
-  auto* currentItem = dynamic_cast<Item*>(ownNetObject.object);
+  auto* currentItem = fastCast<Item>(ownNetObject.object);
   if (currentItem != nullptr && currentItem->isConnectableType()) {
     if (currentItem->containsNet(netNumber)) {
       planar::TileShapePtr currentConnectionShape =
@@ -180,7 +181,7 @@ bool CompleteFreeSpaceExpansionRoom::validate(maze::AutorouteEngine& autorouteEn
     if (currentEntry.object == static_cast<const datastructures::ShapeTree::Storable*>(this)) {
       continue;
     }
-    auto* currentObject = dynamic_cast<board::searchtree::SearchTreeObject*>(currentEntry.object);
+    auto* currentObject = fastCast<board::searchtree::SearchTreeObject>(currentEntry.object);
     if (!currentObject->isTraceObstacle(autorouteEngine.getNetNumber(),
                                         currentEntry.shapeIndexInObject)) {
       continue;
@@ -379,8 +380,8 @@ std::vector<planar::FloatLine> ExpansionDoor::getSectionSegments(double offsetPa
     doorLineSegment = *diagonal;
     shrinkedLineSegment = doorLineSegment.shrinkSegment(offset);
   } else if (this->dimension == 2 &&
-             dynamic_cast<CompleteFreeSpaceExpansionRoom*>(firstRoom.get()) != nullptr &&
-             dynamic_cast<CompleteFreeSpaceExpansionRoom*>(secondRoom.get()) != nullptr) {
+             fastCast<CompleteFreeSpaceExpansionRoom>(firstRoom.get()) != nullptr &&
+             fastCast<CompleteFreeSpaceExpansionRoom>(secondRoom.get()) != nullptr) {
     std::optional<planar::FloatLine> line = calcDoorLineSegment(*doorShape);
     if (!line) {
       return {};

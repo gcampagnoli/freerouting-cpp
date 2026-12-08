@@ -1,5 +1,6 @@
 // Port of app.freerouting.autoroute.maze.MazeSearchEngine
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/maze/MazeSearchEngine.hpp"
 
 #include "freerouting/autoroute/ItemAutorouteInfo.hpp"
@@ -540,7 +541,7 @@ bool MazeSearchEngine::expandToRoomDoors(const MazeListElement& listElement) {
     }
   }
   if (ctrl.viasAllowed && dynamic_cast<drill::ExpansionDrill*>(listElement.door.get()) == nullptr) {
-    if ((somethingExpanded || nextRoomIsThick) && dynamic_cast<CompleteFreeSpaceExpansionRoom*>(&nextRoom) != nullptr) {
+    if ((somethingExpanded || nextRoomIsThick) && fastCast<CompleteFreeSpaceExpansionRoom>(&nextRoom) != nullptr) {
       std::vector<drill::DrillPagePtr> overlappingDrillPages =
           autorouteEngine.drillPageArray.overlappingPages(*nextRoom.getShape());
       for (const drill::DrillPagePtr& toDrillPage : overlappingDrillPages) {
@@ -630,8 +631,8 @@ bool MazeSearchEngine::expandToDoor(const ExpansionDoorPtr& toDoor, const MazeLi
     if (nextRoomIsThick) {
       newShapeEntry = lineSections[i];
       if (toDoor->dimension == 1 && lineSections.size() == 1 &&
-          dynamic_cast<CompleteFreeSpaceExpansionRoom*>(toDoor->firstRoom.get()) != nullptr &&
-          dynamic_cast<CompleteFreeSpaceExpansionRoom*>(toDoor->secondRoom.get()) != nullptr) {
+          fastCast<CompleteFreeSpaceExpansionRoom>(toDoor->firstRoom.get()) != nullptr &&
+          fastCast<CompleteFreeSpaceExpansionRoom>(toDoor->secondRoom.get()) != nullptr) {
         planar::FloatPoint shapeEntryMiddle = newShapeEntry->a.middlePoint(newShapeEntry->b);
         planar::TileShapePtr roomShape = listElement.nextRoom->getShape();
         if (roomShape->minWidth() < 2 * halfWidth) {
@@ -660,8 +661,8 @@ bool MazeSearchEngine::expandToDoor(const ExpansionDoorPtr& toDoor, const MazeLi
 }
 
 bool MazeSearchEngine::doorIsSmall(const ExpansionDoor& door, double traceWidth) const {
-  if (door.dimension == 1 || (dynamic_cast<CompleteFreeSpaceExpansionRoom*>(door.firstRoom.get()) != nullptr &&
-                              dynamic_cast<CompleteFreeSpaceExpansionRoom*>(door.secondRoom.get()) != nullptr)) {
+  if (door.dimension == 1 || (fastCast<CompleteFreeSpaceExpansionRoom>(door.firstRoom.get()) != nullptr &&
+                              fastCast<CompleteFreeSpaceExpansionRoom>(door.secondRoom.get()) != nullptr)) {
     planar::TileShapePtr doorShape = door.getShape();
     if (doorShape->isEmpty()) {
       if (logger::isTraceEnabled()) {

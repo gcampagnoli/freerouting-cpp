@@ -1,6 +1,7 @@
 // Port of app.freerouting.board.facade.RoutingBoard (with RoutingBoardOperations and
 // RoutingBoardSearchFacade).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/facade/RoutingBoard.hpp"
 #include "freerouting/drc/NetRoutingLedger.hpp"
 
@@ -239,7 +240,7 @@ double RoutingBoard::checkTraceSegment(const LineSegment& lineSegment, int layer
   auto obstacleEntries = defaultTree->overlappingTreeEntriesWithClearance(
       shapeToCheck.get(), layer, netNumbers, clClassNo);
   for (const auto& currentObstacleEntry : obstacleEntries) {
-    auto* currentObstacle = dynamic_cast<Item*>(currentObstacleEntry.object);
+    auto* currentObstacle = fastCast<Item>(currentObstacleEntry.object);
     if (currentObstacle == nullptr) continue;
     if (auto* outline = dynamic_cast<BoardOutline*>(currentObstacle)) {
       if (outline->exemptsTrace(currentObstacleEntry.shapeIndexInObject, netNumbers)) continue;

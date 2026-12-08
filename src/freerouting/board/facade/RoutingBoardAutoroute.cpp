@@ -2,6 +2,7 @@
 // finishAutoroute, clearTransientAutorouteState, autoroute, fanout, fanoutFallbackViaRule and
 // the additionalUpdateAfterChange override).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/FailureReason.hpp"
 #include "freerouting/autoroute/expansion/FreeSpaceExpansionRoom.hpp"
 #include "freerouting/autoroute/maze/AutorouteControl.hpp"
@@ -64,7 +65,7 @@ void RoutingBoard::additionalUpdateAfterChange(Item& item) {
     int currentLayer = item.shapeLayer(i);
     searchtree::ObjectSet overlaps = tree.overlappingObjects(currentShape.get(), currentLayer);
     for (searchtree::SearchTreeObject* currentObject : overlaps) {
-      if (auto* room = dynamic_cast<autoroute::expansion::CompleteFreeSpaceExpansionRoom*>(currentObject)) {
+      if (auto* room = fastCast<autoroute::expansion::CompleteFreeSpaceExpansionRoom>(currentObject)) {
         autorouteEngine_->removeCompleteExpansionRoom(room);
       }
     }

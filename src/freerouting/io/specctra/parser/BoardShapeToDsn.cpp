@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/io/specctra/parser/BoardShapeToDsn.hpp"
 
 #include "freerouting/geometry/planar/Circle.hpp"
@@ -14,7 +15,7 @@ namespace planar = geometry::planar;
 using logger = freerouting::logger::FRLogger;
 
 ShapePtr boardToDsn(const CoordinateTransform& transform, const planar::Shape& boardShape, const LayerPtr& layer) {
-  if (const auto* box = dynamic_cast<const planar::IntBox*>(&boardShape)) {
+  if (const auto* box = fastCast<const planar::IntBox>(&boardShape)) {
     return std::make_shared<Rectangle>(layer, transform.boardToDsn(*box));
   }
   if (dynamic_cast<const planar::PolylineShape*>(&boardShape) != nullptr) {
@@ -32,7 +33,7 @@ ShapePtr boardToDsn(const CoordinateTransform& transform, const planar::Shape& b
 
 ShapePtr boardToDsnRel(const CoordinateTransform& transform, const planar::Shape& boardShape,
                        const LayerPtr& layer) {
-  if (const auto* box = dynamic_cast<const planar::IntBox*>(&boardShape)) {
+  if (const auto* box = fastCast<const planar::IntBox>(&boardShape)) {
     return std::make_shared<Rectangle>(layer, transform.boardToDsnRel(*box));
   }
   if (dynamic_cast<const planar::PolylineShape*>(&boardShape) != nullptr) {

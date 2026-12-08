@@ -2,6 +2,7 @@
 //
 // printInfo / getHoverInfo (GUI) are not ported.
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/model/items/Trace.hpp"
 
 #include "freerouting/board/actions/ItemSelectionFilter.hpp"
@@ -169,7 +170,7 @@ ItemSet Trace::getNormalContacts() {
       contactBounds = boundingBox();
     }
     for (searchtree::SearchTreeObject* obj : board->overlappingObjects(*contactBounds, layer_)) {
-      auto* item = dynamic_cast<Item*>(obj);
+      auto* item = fastCast<Item>(obj);
       if (item == nullptr || item == this || !item->sharesNet(*this) || !item->sharesLayer(*this)) {
         continue;
       }
@@ -196,7 +197,7 @@ ItemSet Trace::getNormalContacts(const PointPtr& point, bool ignoreNet) {
   ItemSet result;
   for (searchtree::SearchTreeObject* currentObject :
        board->overlappingObjects(*searchShape, layer_)) {
-    auto* currentItem = dynamic_cast<Item*>(currentObject);
+    auto* currentItem = fastCast<Item>(currentObject);
     if (currentItem == nullptr) continue;
     if (currentItem != this && currentItem->sharesLayer(*this) &&
         (ignoreNet || currentItem->sharesNet(*this))) {

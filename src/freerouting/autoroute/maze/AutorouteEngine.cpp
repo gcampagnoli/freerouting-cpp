@@ -5,6 +5,7 @@
 // the thread's ExpansionArena and clear() breaks the cycles of everything no longer reachable.
 // The COMPLETE_ROOM / compare_trace debug traces of Java are dropped (logging only).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/maze/AutorouteEngine.hpp"
 
 #include "freerouting/autoroute/ItemAutorouteInfo.hpp"
@@ -371,7 +372,7 @@ std::vector<CompleteFreeSpaceExpansionRoomPtr> AutorouteEngine::completeExpansio
     const board::searchtree::SearchTreeObject* ignoreObject = nullptr;
     for (const ExpansionDoorPtr& currentDoor : room->getDoors()) {
       ExpansionRoom* otherRoom = currentDoor->otherRoom(static_cast<const ExpansionRoom*>(room.get()));
-      auto* freeRoom = dynamic_cast<CompleteFreeSpaceExpansionRoom*>(otherRoom);
+      auto* freeRoom = fastCast<CompleteFreeSpaceExpansionRoom>(otherRoom);
       if (freeRoom != nullptr && currentDoor->dimension == 2) {
         fromDoorShape = currentDoor->getShape();
         ignoreObject = freeRoom;

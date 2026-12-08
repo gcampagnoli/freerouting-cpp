@@ -1,5 +1,6 @@
 // Port of app.freerouting.autoroute.path.FoundConnectionInserter
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/path/FoundConnectionInserter.hpp"
 
 #include "freerouting/autoroute/maze/AutorouteControl.hpp"
@@ -300,7 +301,7 @@ ItemSet FoundConnectionInserter::resolveTerminal(const TerminalAnchor& anchor) {
     return live;
   }
   for (auto* object : board_.overlappingObjects(*planar::TileShape::getInstance(*anchor.point), anchor.layer)) {
-    auto* item = dynamic_cast<Item*>(object);
+    auto* item = fastCast<Item>(object);
     if (item == nullptr || !item->containsNet(ctrl_.netNumber)) {
       continue;
     }

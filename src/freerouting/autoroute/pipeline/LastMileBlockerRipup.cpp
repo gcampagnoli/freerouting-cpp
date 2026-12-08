@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/pipeline/LastMileBlockerRipup.hpp"
 
 #include "freerouting/autoroute/pipeline/RipupMemory.hpp"
@@ -32,7 +33,7 @@ int LastMileBlockerRipup::ripBlockers(board::facade::RoutingBoard& board, const 
     geometry::planar::IntBoxPtr box = corridor(airline.fromCorner, airline.toCorner);
     board::facade::BasicBoard::ObjectSet overlapping = board.overlappingObjects(*box, -1);
     for (auto* object : overlapping) {
-      auto* item = dynamic_cast<Item*>(object);
+      auto* item = fastCast<Item>(object);
       if (item == nullptr) {
         continue;
       }

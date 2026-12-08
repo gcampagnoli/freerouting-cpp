@@ -1,4 +1,5 @@
 // Port of app.freerouting.board.searchtree.ExactCopper
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/searchtree/ExactCopper.hpp"
 
 #include "freerouting/geometry/planar/Circle.hpp"
@@ -29,7 +30,7 @@ ExactCopperPtr ExactCopper::of(const geometry::planar::Shape* shape, double grow
     return std::make_shared<const ExactCopper>(nullptr, circle->center->toFloat(),
                                                circle->radius + grow);
   }
-  if (auto tile = dynamic_cast<const geometry::planar::TileShape*>(shape)) {
+  if (auto tile = fastCast<const geometry::planar::TileShape>(shape)) {
     if (!tile->isEmpty() && tile->isBounded() && tile->borderLineCount() > 0) {
       return std::make_shared<const ExactCopper>(tile->selfTile(), FloatPoint(0, 0), grow);
     }

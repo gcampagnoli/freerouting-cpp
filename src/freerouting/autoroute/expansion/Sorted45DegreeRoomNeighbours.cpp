@@ -2,6 +2,7 @@
 //
 // The ROOM_EDGE_REMOVE debug traces of Java are dropped (logging only).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/ItemAutorouteInfo.hpp"
 #include "freerouting/autoroute/expansion/ExpansionDoor.hpp"
 #include "freerouting/autoroute/expansion/FreeSpaceExpansionRoom.hpp"
@@ -148,17 +149,17 @@ std::unique_ptr<Neighbours45> Neighbours45::calculateNeighbours(ExpansionRoom& r
   autorouteSearchTree.overlappingTreeEntries(roomShape.get(), room.getLayer(), overlappingObjects);
   std::stable_sort(overlappingObjects.begin(), overlappingObjects.end(),
                    [](const ShapeTree::TreeEntry& e1, const ShapeTree::TreeEntry& e2) {
-                     int idDiff = dynamic_cast<SearchTreeObject*>(e1.object)->getId() -
-                                  dynamic_cast<SearchTreeObject*>(e2.object)->getId();
+                     int idDiff = fastCast<SearchTreeObject>(e1.object)->getId() -
+                                  fastCast<SearchTreeObject>(e2.object)->getId();
                      if (idDiff != 0) {
                        return idDiff < 0;
                      }
                      return e1.shapeIndexInObject < e2.shapeIndexInObject;
                    });
-  auto* fsRoom = dynamic_cast<CompleteFreeSpaceExpansionRoom*>(completedRoom.get());
+  auto* fsRoom = fastCast<CompleteFreeSpaceExpansionRoom>(completedRoom.get());
   auto* obsRoom = dynamic_cast<ObstacleExpansionRoom*>(completedRoom.get());
   for (const ShapeTree::TreeEntry& currentEntry : overlappingObjects) {
-    auto* currentObject = dynamic_cast<SearchTreeObject*>(currentEntry.object);
+    auto* currentObject = fastCast<SearchTreeObject>(currentEntry.object);
     if (sameObject(currentObject, &room)) {
       continue;
     }
@@ -172,7 +173,7 @@ std::unique_ptr<Neighbours45> Neighbours45::calculateNeighbours(ExpansionRoom& r
     planar::IntOctagonPtr intersection = roomOct->intersection(*currentOct);
     int dimension = intersection->dimension();
     if (dimension > 1 && obsRoom != nullptr) {
-      if (auto* currentItem = dynamic_cast<Item*>(currentObject)) {
+      if (auto* currentItem = fastCast<Item>(currentObject)) {
         if (currentItem->isRoutable()) {
           ItemAutorouteInfo& itemInfo = currentItem->getAutorouteInfo();
           std::shared_ptr<ObstacleExpansionRoom> currentOverlapRoom =
@@ -190,7 +191,7 @@ std::unique_ptr<Neighbours45> Neighbours45::calculateNeighbours(ExpansionRoom& r
       ExpansionRoomPtr neighbourRoom;
       if (auto* exRoom = dynamic_cast<ExpansionRoom*>(currentObject)) {
         neighbourRoom = exRoom->shared_from_this();
-      } else if (auto* currentItem = dynamic_cast<Item*>(currentObject)) {
+      } else if (auto* currentItem = fastCast<Item>(currentObject)) {
         if (currentItem->isRoutable()) {
           ItemAutorouteInfo& itemInfo = currentItem->getAutorouteInfo();
           neighbourRoom = itemInfo.getExpansionRoom(currentEntry.shapeIndexInObject, autorouteSearchTree);
@@ -345,7 +346,7 @@ bool Neighbours45::tryRemoveEdgeLine(int netNumber, ShapeSearchTree& autorouteSe
     return false;
   }
   planar::IntOctagonPtr roomOct = planar::as<planar::IntOctagon>(currentIncompleteRoom->getShape());
-  if (roomOct == nullptr || dynamic_cast<const planar::IntBox*>(roomOct.get()) != nullptr) {
+  if (roomOct == nullptr || fastCast<const planar::IntBox>(roomOct.get()) != nullptr) {
     // Java instanceof IntOctagon (IntBox is not an IntOctagon in Java)
     logger::warn("Sorted45DegreeRoomNeighbours.tryRemoveEdgeLine: IntOctagon expected for roomShape type");
     return false;
@@ -370,7 +371,7 @@ bool Neighbours45::tryRemoveEdgeLine(int netNumber, ShapeSearchTree& autorouteSe
     for (const ExpansionDoorPtr& currentDoor : completedRoom->getDoors()) {
       if (currentDoor->dimension == 2) {
         CompleteExpansionRoom* otherRoom = currentDoor->otherRoom(completedRoom.get());
-        if (auto* freeRoom = dynamic_cast<CompleteFreeSpaceExpansionRoom*>(otherRoom)) {
+        if (auto* freeRoom = fastCast<CompleteFreeSpaceExpansionRoom>(otherRoom)) {
           planar::TileShapePtr currentDoorShape = currentDoor->getShape();
           double currentDoorArea = currentDoorShape->area();
           if (currentDoorArea > maxDoorArea) {

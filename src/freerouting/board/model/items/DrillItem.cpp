@@ -1,5 +1,6 @@
 // Port of app.freerouting.board.model.items.DrillItem
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/model/items/DrillItem.hpp"
 
 #include "freerouting/board/facade/BasicBoard.hpp"
@@ -215,7 +216,7 @@ ItemSet DrillItem::getNormalContacts() {
     }
   }
   for (searchtree::SearchTreeObject* currentObject : overlaps) {
-    auto* currentItem = dynamic_cast<Item*>(currentObject);
+    auto* currentItem = fastCast<Item>(currentObject);
     if (currentItem == nullptr || currentItem == this || !currentItem->sharesNet(*this) ||
         !currentItem->sharesLayer(*this)) {
       continue;

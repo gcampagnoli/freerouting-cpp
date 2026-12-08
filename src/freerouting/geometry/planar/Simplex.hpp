@@ -1,6 +1,7 @@
 #pragma once
 // Port of app.freerouting.geometry.planar.Simplex
 
+#include "freerouting/datastructures/OnceFlag.hpp"
 #include "freerouting/geometry/planar/FloatPoint.hpp"
 #include "freerouting/geometry/planar/TileShape.hpp"
 
@@ -13,6 +14,7 @@ namespace freerouting::geometry::planar {
 /// right of a directed line. The lines are sorted by direction.
 class Simplex final : public TileShape {
  public:
+  const Simplex* asSimplex() const override { return this; }
   /// Empty simplex (no lines).
   static const SimplexPtr& EMPTY();
 
@@ -114,13 +116,13 @@ class Simplex final : public TileShape {
   const std::vector<LinePtr> lines_;
 
   // Lazily computed caches (Java transient fields). Each is filled once, thread-safely.
-  mutable std::once_flag cornersOnce_;
+  mutable datastructures::OnceFlag cornersOnce_;
   mutable std::vector<PointPtr> precalculatedCorners_;
-  mutable std::once_flag floatCornersOnce_;
+  mutable datastructures::OnceFlag floatCornersOnce_;
   mutable std::vector<FloatPoint> precalculatedFloatCorners_;
-  mutable std::once_flag boxOnce_;
+  mutable datastructures::OnceFlag boxOnce_;
   mutable IntBoxPtr precalculatedBoundingBox_;
-  mutable std::once_flag octOnce_;
+  mutable datastructures::OnceFlag octOnce_;
   mutable IntOctagonPtr precalculatedBoundingOctagon_;
 };
 

@@ -187,7 +187,7 @@ bool Polyline::isMultipleOf45Degree() const {
 }
 
 const std::vector<PointPtr>& Polyline::corners() const {
-  std::call_once(cornersOnce_, [this] {
+  datastructures::callOnce(cornersOnce_, [this] {
     if (lines.size() < 2) return;
     precalculatedCorners_.reserve(lines.size() - 1);
     for (size_t i = 0; i + 1 < lines.size(); i++) {
@@ -198,7 +198,7 @@ const std::vector<PointPtr>& Polyline::corners() const {
 }
 
 const std::vector<FloatPoint>& Polyline::cornerApproxArr() const {
-  std::call_once(floatCornersOnce_, [this] {
+  datastructures::callOnce(floatCornersOnce_, [this] {
     if (lines.size() < 2) return;
     precalculatedFloatCorners_.reserve(lines.size() - 1);
     for (size_t i = 0; i + 1 < lines.size(); i++) {
@@ -442,7 +442,7 @@ IntBoxPtr Polyline::boundingBox(int requestedFromCornerNo, int requestedToCorner
 }
 
 IntBoxPtr Polyline::boundingBox() const {
-  std::call_once(boxOnce_,
+  datastructures::callOnce(boxOnce_,
                  [this] { precalculatedBoundingBox_ = boundingBox(0, cornerCount() - 1); });
   return precalculatedBoundingBox_;
 }

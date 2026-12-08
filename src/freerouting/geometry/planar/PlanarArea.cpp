@@ -1,4 +1,5 @@
 // Port of app.freerouting.geometry.planar.PlanarArea (JTS replaced by Boost.Geometry)
+#include "freerouting/FastCast.hpp"
 #include "freerouting/geometry/planar/PlanarArea.hpp"
 
 #include "freerouting/geometry/planar/Area.hpp"
@@ -153,7 +154,7 @@ PlanarArea PlanarArea::fromPolylineShape(const PolylineShape* poly) {
 PlanarArea PlanarArea::fromShape(const Shape* shape) {
   if (shape == nullptr) return empty();
   if (auto circle = dynamic_cast<const Circle*>(shape)) return fromCircle(circle, 32);
-  if (auto box = dynamic_cast<const IntBox*>(shape)) return fromBox(box);
+  if (auto box = fastCast<const IntBox>(shape)) return fromBox(box);
   if (auto poly = dynamic_cast<const PolylineShape*>(shape)) return fromPolylineShape(poly);
   return empty();
 }

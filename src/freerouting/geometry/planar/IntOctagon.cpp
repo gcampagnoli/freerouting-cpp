@@ -292,7 +292,7 @@ bool IntOctagon::isNormalized() const {
 
 SimplexPtr IntOctagon::toSimplex() const {
   if (isEmpty()) return Simplex::EMPTY();
-  std::call_once(simplexOnce_, [this] {
+  datastructures::callOnce(simplexOnce_, [this] {
     std::vector<LinePtr> lines(8);
     for (int i = 0; i < 8; i++) {
       lines[static_cast<size_t>(i)] = borderLine(i);

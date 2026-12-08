@@ -71,6 +71,9 @@ class CompleteFreeSpaceExpansionRoom final : public FreeSpaceExpansionRoom,
   CompleteFreeSpaceExpansionRoom(geometry::planar::TileShapePtr shape, int layer, int id)
       : FreeSpaceExpansionRoom(std::move(shape), layer), id_(id) {}
 
+  CompleteFreeSpaceExpansionRoom* asCompleteFreeSpaceExpansionRoom() override { return this; }
+  const CompleteFreeSpaceExpansionRoom* asCompleteFreeSpaceExpansionRoom() const override { return this; }
+
   // --- ShapeTree::Storable / SearchTreeObject -------------------------------------------
   void setSearchTreeEntries(std::vector<datastructures::ShapeTree::LeafPtr> entries,
                             const datastructures::ShapeTree& tree) override;

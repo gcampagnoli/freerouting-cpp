@@ -2,6 +2,7 @@
 //
 // The CHECK_RIPUP debug trace of Java is dropped (logging only).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/expansion/ExpansionDoor.hpp"
 #include "freerouting/autoroute/expansion/ObstacleExpansionRoom.hpp"
 #include "freerouting/autoroute/maze/AutorouteControl.hpp"
@@ -192,7 +193,7 @@ bool MazeRipupResolver::enterThroughSmallDoor(const MazeListElement& listElement
   search_.autorouteEngine.autorouteSearchTree.overlappingObjects(checkShape.get(), currentLayer, ignoreNetNos,
                                                                  &overlappingObjects);
   for (board::searchtree::SearchTreeObject* currentObject : overlappingObjects) {
-    auto* currentItem = dynamic_cast<Item*>(currentObject);
+    auto* currentItem = fastCast<Item>(currentObject);
     if (currentItem == nullptr || currentItem == &ignoreItem) {
       continue;
     }

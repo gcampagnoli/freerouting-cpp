@@ -5,6 +5,7 @@
 // getDetailedFillArea returns the empty area where Java would return null (area not filled and
 // no cached fill yet).
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/model/items/ConductionArea.hpp"
 
 #include "freerouting/autoroute/plane/PlaneOutlineSmoothing.hpp"
@@ -147,7 +148,7 @@ void ConductionArea::ensureDetailedFillCache(double maxClearanceLookupBoard, int
     std::vector<PlanarArea> foreignClearances;
     std::vector<PlanarArea> sameNetClearances;
     for (searchtree::SearchTreeObject* ob : board->overlappingObjects(inflatedBbox, layerIndex)) {
-      auto* currentItem = dynamic_cast<Item*>(ob);
+      auto* currentItem = fastCast<Item>(ob);
       if (currentItem == nullptr || currentItem == this) continue;
       if (!currentItem->sharesLayer(*this)) continue;
       if ((dynamic_cast<Trace*>(currentItem) != nullptr ||
@@ -236,20 +237,20 @@ ItemSet ConductionArea::getNormalContacts() {
     for (int i = 0; i < tileShapeCount(); i++) {
       TileShapePtr tile = getTileShape(i);
       for (searchtree::SearchTreeObject* currentObject : board->overlappingObjects(*tile, getLayer())) {
-        if (isContactInTile(currentObject, *tile)) result.insert(dynamic_cast<Item*>(currentObject));
+        if (isContactInTile(currentObject, *tile)) result.insert(fastCast<Item>(currentObject));
       }
     }
     return result;
   }
   for (searchtree::SearchTreeObject* currentObject : *overlaps) {
-    result.insert(dynamic_cast<Item*>(currentObject));
+    result.insert(fastCast<Item>(currentObject));
   }
   return result;
 }
 
 std::optional<std::vector<PointPtr>> ConductionArea::contactPoints(
     searchtree::SearchTreeObject* object) {
-  auto* item = dynamic_cast<Item*>(object);
+  auto* item = fastCast<Item>(object);
   if (item == nullptr || item == this || !item->sharesNet(*this) || !item->sharesLayer(*this)) {
     return std::nullopt;
   }

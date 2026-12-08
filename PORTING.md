@@ -272,6 +272,17 @@ CLI session file); none of them exists in Java.
 - Board deep copy (`BasicBoard` copy constructor): the copied traces, drill items and an up to date
   outline adopt the default tree shapes of their source items instead of calculating them again.
   `FREEROUTING_VERIFY_COPY_SHAPES=1` recalculates them and logs any difference.
+- `fastCast<T>(p)` (`FastCast.hpp`) replaces `dynamic_cast<T*>(p)` for `SearchTreeObject`, `Item`,
+  `CompleteFreeSpaceExpansionRoom`, `TileShape`, `IntOctagon`, `IntBox` and `Simplex`: the root
+  classes (`ComparableObject`, `ExpansionRoom`, `Area`) have virtual type queries (`asItem()`, ...)
+  that return the same pointer. These classes use virtual inheritance, where `dynamic_cast` walks
+  the hierarchy comparing type names with `strcmp`; in the maze search it took about 30% of the
+  autorouter time (Java `instanceof` is nearly free). Search tree nodes use `isLeaf` instead of
+  `dynamic_cast<Leaf*>`.
+- The lazily computed geometry caches (`Line` direction, `Polyline`/`Simplex` corners, bounding
+  shapes) use `datastructures::OnceFlag` instead of `std::once_flag`: same once-only semantics
+  without an operating system object (with MinGW every `std::once_flag` creates and closes a
+  kernel event on first use).
 - Tried and dropped: LTO (`-flto`) does not link with MinGW (`.gnu.linkonce` thunk conflicts).
 
 ## Temporary stubs

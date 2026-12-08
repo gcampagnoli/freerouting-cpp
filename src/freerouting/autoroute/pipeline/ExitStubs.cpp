@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/pipeline/ExitStubs.hpp"
 
 #include "freerouting/board/facade/RoutingBoard.hpp"
@@ -230,7 +231,7 @@ int ExitStubs::endProbeLength(BasicBoard& board, const IntPointPtr& end, int lay
   IntBox area(end->x - search, end->y - search, end->x + search, end->y + search);
   FloatPoint at = end->toFloat();
   for (auto* entry : board.overlappingObjects(area, layer)) {
-    auto* item = dynamic_cast<Item*>(entry);
+    auto* item = fastCast<Item>(entry);
     if (item == nullptr || !item->isTraceObstacle(net)) continue;
     int needed = half + matrix.getValue(item->clearanceClassIndex(), traceClassNo, layer, false) + margin;
     if (needed <= length) continue;
@@ -925,7 +926,7 @@ double ExitStubs::slack(BasicBoard& board, const IntPointPtr& from, const IntPoi
   FloatPoint a = from->toFloat();
   FloatPoint b = to->toFloat();
   for (auto* entry : board.overlappingObjects(area, layer)) {
-    auto* item = dynamic_cast<Item*>(entry);
+    auto* item = fastCast<Item>(entry);
     if (item == nullptr || !item->isTraceObstacle(net)) continue;
     int required = ruleClearance(board, traceClassNo, *item, layer, allowance);
     for (int i = 0; i < item->tileShapeCount(); i++) {

@@ -114,7 +114,7 @@ bool Simplex::isBounded() const {
 PointPtr Simplex::corner(int cornerIndex) const {
   int no = clampIndex(cornerIndex, "Simplex.corner: no is < 0",
                       "Simplex.corner: no must be less than lines.length - 1");
-  std::call_once(cornersOnce_, [this] {
+  datastructures::callOnce(cornersOnce_, [this] {
     size_t n = lines_.size();
     precalculatedCorners_.resize(n);
     for (size_t i = 0; i < n; i++) {
@@ -136,7 +136,7 @@ FloatPoint Simplex::cornerApprox(int cornerIndex) const {
 }
 
 std::vector<FloatPoint> Simplex::cornerApproxArr() const {
-  std::call_once(floatCornersOnce_, [this] {
+  datastructures::callOnce(floatCornersOnce_, [this] {
     size_t n = lines_.size();
     precalculatedFloatCorners_.reserve(n);
     for (size_t i = 0; i < n; i++) {
@@ -288,7 +288,7 @@ SimplexPtr Simplex::translateBy(const Vector& vector) const {
 
 IntBoxPtr Simplex::boundingBox() const {
   if (lines_.empty()) return IntBox::EMPTY();
-  std::call_once(boxOnce_, [this] {
+  datastructures::callOnce(boxOnce_, [this] {
     double llx = INT_MAX;
     double lly = INT_MAX;
     double urx = INT_MIN;
@@ -307,7 +307,7 @@ IntBoxPtr Simplex::boundingBox() const {
 }
 
 IntOctagonPtr Simplex::boundingOctagon() const {
-  std::call_once(octOnce_, [this] {
+  datastructures::callOnce(octOnce_, [this] {
     double lx = INT_MAX;
     double ly = INT_MAX;
     double rx = INT_MIN;

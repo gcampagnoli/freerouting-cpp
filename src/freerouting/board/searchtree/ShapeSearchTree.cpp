@@ -1,5 +1,6 @@
 // Port of app.freerouting.board.searchtree.ShapeSearchTree (+ 45 / 90 degree subclasses)
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/searchtree/ShapeSearchTree.hpp"
 
 #include "freerouting/board/facade/BasicBoard.hpp"
@@ -43,11 +44,11 @@ void sortLeaves(std::vector<datastructures::ShapeTree::Leaf*>& leaves, size_t co
 }
 
 SearchTreeObject* asObject(datastructures::ShapeTree::Storable* storable) {
-  return dynamic_cast<SearchTreeObject*>(storable);
+  return fastCast<SearchTreeObject>(storable);
 }
 
 IntOctagonPtr boundingOctagonOf(const ConvexShape* shape) {
-  auto* tile = dynamic_cast<const TileShape*>(shape);
+  auto* tile = fastCast<const TileShape>(shape);
   return tile != nullptr ? tile->boundingOctagon() : nullptr;
 }
 
@@ -277,7 +278,7 @@ ObjectSet ShapeSearchTree::overlappingObjects(
     logger::warn("ShapeSearchTree.overlaps: shape not bounded");
     return result;
   }
-  bool is45Degree = dynamic_cast<const IntOctagon*>(shape) != nullptr;
+  bool is45Degree = fastCast<const IntOctagon>(shape) != nullptr;
   ReentrantReadWriteLock::ReadGuard lock(treeLock());
   std::vector<Leaf*> leaves;
   collectOverlapsUnlocked(*bounds, leaves);
@@ -289,7 +290,7 @@ ObjectSet ShapeSearchTree::overlappingObjects(
       continue;
     }
     TileShapePtr currentShape = currentObject->getTreeShape(*this, shapeIndex);
-    if ((is45Degree && dynamic_cast<const IntOctagon*>(currentShape.get()) != nullptr) ||
+    if ((is45Degree && fastCast<const IntOctagon>(currentShape.get()) != nullptr) ||
         currentShape->intersects(*shape)) {
       result.insert(currentObject);
     }
@@ -361,8 +362,8 @@ std::optional<ObjectSet> ShapeSearchTree::overlappingObjectsWithPointIn(
         TileShapePtr areaShape = area.getTreeShape(*this, areaLeaf->shapeIndexInObject);
         if (!areaShape->contains(*point)) continue;
         if (!leafShape) leafShape = currentObject->getTreeShape(*this, shapeIndex);
-        if ((dynamic_cast<const IntOctagon*>(areaShape.get()) != nullptr &&
-             dynamic_cast<const IntOctagon*>(leafShape.get()) != nullptr) ||
+        if ((fastCast<const IntOctagon>(areaShape.get()) != nullptr &&
+             fastCast<const IntOctagon>(leafShape.get()) != nullptr) ||
             leafShape->intersects(*areaShape)) {
           result.insert(currentObject);
           found = true;
@@ -399,7 +400,7 @@ void ShapeSearchTree::overlappingTreeEntriesUnlocked(const ConvexShape* shape, i
     return;
   }
   std::vector<Leaf*> tmpList;
-  bool is45Degree = dynamic_cast<const IntOctagon*>(shape) != nullptr;
+  bool is45Degree = fastCast<const IntOctagon>(shape) != nullptr;
   collectOverlapsUnlocked(*bounds, tmpList);
   size_t keptCount = 0;
   for (size_t leafIndex = 0; leafIndex < tmpList.size(); leafIndex++) {
@@ -413,7 +414,7 @@ void ShapeSearchTree::overlappingTreeEntriesUnlocked(const ConvexShape* shape, i
       }
     }
     if (!ignoreObject && obstaclesOf != nullptr) {
-      auto* currentItem = dynamic_cast<Item*>(currentObject);
+      auto* currentItem = fastCast<Item>(currentObject);
       if (currentItem == nullptr || currentItem == obstaclesOf ||
           !currentItem->isObstacle(*obstaclesOf)) {
         ignoreObject = true;
@@ -422,7 +423,7 @@ void ShapeSearchTree::overlappingTreeEntriesUnlocked(const ConvexShape* shape, i
     if (!ignoreObject) {
       TileShapePtr currentShape = currentObject->getTreeShape(*this, shapeIndex);
       bool addItem;
-      if (is45Degree && dynamic_cast<const IntOctagon*>(currentShape.get()) != nullptr) {
+      if (is45Degree && fastCast<const IntOctagon>(currentShape.get()) != nullptr) {
         addItem = true;
       } else {
         addItem = currentShape->intersects(*shape);
@@ -498,7 +499,7 @@ void ShapeSearchTree::overlappingTreeEntriesWithClearanceUnlocked(
       }
     }
     if (ignoreItem) continue;
-    if (auto* currentItem = dynamic_cast<Item*>(currentObject)) {
+    if (auto* currentItem = fastCast<Item>(currentObject)) {
       if (obstaclesOf != nullptr &&
           (currentItem == obstaclesOf || !currentItem->isObstacle(*obstaclesOf))) {
         continue;
@@ -611,7 +612,7 @@ ExactCopperPtr ShapeSearchTree::exactCopperOf(SearchTreeObject* treeObject, int 
 
 bool ShapeSearchTree::enlargedSimplexApart(const IntOctagon* queryOctagon,
                                            const TileShape& entryShape, int halfClearance) {
-  auto* entrySimplex = dynamic_cast<const Simplex*>(&entryShape);
+  auto* entrySimplex = fastCast<const Simplex>(&entryShape);
   if (queryOctagon == nullptr || entrySimplex == nullptr) return false;
   IntOctagonPtr entryOctagon = entrySimplex->boundingOctagon();
   return entryOctagon &&
@@ -619,11 +620,11 @@ bool ShapeSearchTree::enlargedSimplexApart(const IntOctagon* queryOctagon,
 }
 
 bool ShapeSearchTree::boundingOctagonsApart(const ConvexShape& a, const ConvexShape& b) {
-  if (dynamic_cast<const Simplex*>(&a) == nullptr && dynamic_cast<const Simplex*>(&b) == nullptr) {
+  if (fastCast<const Simplex>(&a) == nullptr && fastCast<const Simplex>(&b) == nullptr) {
     return false;
   }
-  auto* tileA = dynamic_cast<const TileShape*>(&a);
-  auto* tileB = dynamic_cast<const TileShape*>(&b);
+  auto* tileA = fastCast<const TileShape>(&a);
+  auto* tileB = fastCast<const TileShape>(&b);
   if (tileA == nullptr || tileB == nullptr) return false;
   IntOctagonPtr octagonA = tileA->boundingOctagon();
   IntOctagonPtr octagonB = tileB->boundingOctagon();
@@ -657,7 +658,7 @@ void ShapeSearchTree::overlappingItemsWithClearance(const ConvexShape* shape, in
   overlappingTreeEntriesWithClearanceExact(shape, layer, ignoreNetNos, clearanceClassIndex,
                                            treeEntries, exactShape);
   for (const auto& entry : treeEntries) {
-    if (auto* item = dynamic_cast<Item*>(entry.object)) obstacles.insert(item);
+    if (auto* item = fastCast<Item>(entry.object)) obstacles.insert(item);
   }
 }
 

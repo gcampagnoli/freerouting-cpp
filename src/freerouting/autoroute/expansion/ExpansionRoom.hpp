@@ -14,6 +14,7 @@ class SearchTreeObject;
 namespace freerouting::autoroute::expansion {
 
 class ExpandableObject;
+class CompleteFreeSpaceExpansionRoom;
 class ExpansionDoor;
 class TargetItemExpansionDoor;
 
@@ -39,6 +40,10 @@ class ExpansionRoom : public std::enable_shared_from_this<ExpansionRoom> {
   virtual geometry::planar::TileShapePtr getShape() const = 0;
   virtual int getLayer() const = 0;
   virtual int getId() const = 0;
+
+  /// Type query for fastCast (FastCast.hpp): this room as CompleteFreeSpaceExpansionRoom or nullptr.
+  virtual CompleteFreeSpaceExpansionRoom* asCompleteFreeSpaceExpansionRoom() { return nullptr; }
+  virtual const CompleteFreeSpaceExpansionRoom* asCompleteFreeSpaceExpansionRoom() const { return nullptr; }
 };
 
 using ExpansionRoomPtr = std::shared_ptr<ExpansionRoom>;

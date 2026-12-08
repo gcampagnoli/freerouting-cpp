@@ -5,6 +5,7 @@
 // The COMPLETE_SHAPE debug-anchor traces (hard coded net/coordinate filters) are not ported; they
 // do not change the result.
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/expansion/FreeSpaceExpansionRoom.hpp"
 #include "freerouting/board/facade/BasicBoard.hpp"
 #include "freerouting/board/model/items/Item.hpp"
@@ -49,14 +50,14 @@ std::string describeBounds(const planar::IntBox& bounds) {
 }
 
 int obstacleId(const SearchTreeObject* object) {
-  auto* item = dynamic_cast<const model::items::Item*>(object);
+  auto* item = fastCast<const model::items::Item>(object);
   return item != nullptr ? item->getId() : -1;
 }
 
 void traceBlocked(int netNumber, int roomLayer, const planar::IntBox& contained,
                   const SearchTreeObject* currentObject, const planar::IntBox& obstacleBounds) {
   if (!logger::isTraceEnabled()) return;
-  std::string type = dynamic_cast<const CompleteFreeSpaceExpansionRoom*>(currentObject) != nullptr
+  std::string type = fastCast<const CompleteFreeSpaceExpansionRoom>(currentObject) != nullptr
                          ? "CompleteFreeSpaceExpansionRoom"
                          : "Item";
   logger::trace("COMPLETE_SHAPE_BLOCKED net=" + std::to_string(netNumber) +
@@ -107,7 +108,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree::completeShape(
     TreeNode* currentNode;
     while ((currentNode = popNode(stack)) != nullptr) {
       if (currentNode->boundingShape->intersects(static_cast<const planar::Shape&>(*boundingShape))) {
-        if (auto* leaf = dynamic_cast<Leaf*>(currentNode)) {
+        if (auto* leaf = currentNode->isLeaf ? static_cast<Leaf*>(currentNode) : nullptr) {
           overlappingLeaves.push_back(leaf);
         } else {
           auto* inner = static_cast<InnerNode*>(currentNode);
@@ -120,7 +121,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree::completeShape(
   std::stable_sort(overlappingLeaves.begin(), overlappingLeaves.end(),
                    [](const Leaf* a, const Leaf* b) { return a->compareTo(*b) < 0; });
   for (Leaf* currentLeaf : overlappingLeaves) {
-    auto* currentObject = dynamic_cast<SearchTreeObject*>(currentLeaf->object);
+    auto* currentObject = fastCast<SearchTreeObject>(currentLeaf->object);
     int shapeIndex = currentLeaf->shapeIndexInObject;
     if (currentObject->isTraceObstacle(netNumber, shapeIndex) &&
         currentObject->shapeLayer(shapeIndex) == roomLayer && currentObject != ignoreObject) {
@@ -133,7 +134,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree::completeShape(
             currentIncompleteRoom->getShape()->intersection(*currentObjectShape);
         if (intersection->dimension() == 2) {
           bool ignoreExpansionRoom =
-              dynamic_cast<CompleteFreeSpaceExpansionRoom*>(currentObject) != nullptr &&
+              fastCast<CompleteFreeSpaceExpansionRoom>(currentObject) != nullptr &&
               ignoreShape != nullptr && ignoreShape->contains(*intersection);
           if (!ignoreExpansionRoom) {
             somethingChanged = true;
@@ -362,7 +363,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
     }
     if (currentNode->isLeaf) {
       auto* currentLeaf = static_cast<Leaf*>(currentNode);
-      auto* currentObject = dynamic_cast<SearchTreeObject*>(currentLeaf->object);
+      auto* currentObject = fastCast<SearchTreeObject>(currentLeaf->object);
       int shapeIndex = currentLeaf->shapeIndexInObject;
       bool isObstacle = currentObject->isTraceObstacle(netNumber, shapeIndex);
       bool sameLayer = currentObject->shapeLayer(shapeIndex) == roomLayer;
@@ -373,7 +374,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
       planar::TileShapePtr treeShape = currentObject->getTreeShape(*this, shapeIndex);
       // IntOctagon::boundingOctagon returns the octagon itself.
       planar::IntOctagonPtr currentObjectShape =
-          dynamic_cast<const planar::IntOctagon*>(treeShape.get()) != nullptr
+          fastCast<const planar::IntOctagon>(treeShape.get()) != nullptr
               ? std::static_pointer_cast<const planar::IntOctagon>(std::move(treeShape))
               : treeShape->boundingOctagon();
       bool overlapsAny = false;
@@ -393,7 +394,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
       for (const IncompleteRoomPtr& currentRoom : result) {
         auto currentShape = std::static_pointer_cast<const planar::IntOctagon>(currentRoom->getShape());
         if (currentShape->overlaps(*currentObjectShape)) {
-          if (dynamic_cast<CompleteFreeSpaceExpansionRoom*>(currentObject) != nullptr &&
+          if (fastCast<CompleteFreeSpaceExpansionRoom>(currentObject) != nullptr &&
               ignoreShape != nullptr) {
             planar::IntOctagonPtr intersection = currentShape->intersection(*currentObjectShape);
             if (ignoreShape->contains(*intersection)) {
@@ -466,7 +467,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::restrainShape(
   }
   planar::IntOctagonPtr shapeToBeContained;
   if (containedShape->isIntOctagon() ||
-      dynamic_cast<const planar::Simplex*>(containedShape.get()) != nullptr) {
+      fastCast<const planar::Simplex>(containedShape.get()) != nullptr) {
     shapeToBeContained = containedShape->boundingOctagon();
     if (shapeToBeContained == nullptr) {
       logger::warn("restrain_shape: cannot convert Simplex to IntOctagon");
@@ -479,7 +480,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::restrainShape(
   planar::IntOctagonPtr roomShape;
   const planar::TileShapePtr& rawRoomShape = incompleteRoom.getShape();
   if (rawRoomShape != nullptr && (rawRoomShape->isIntOctagon() ||
-                                  dynamic_cast<const planar::Simplex*>(rawRoomShape.get()) != nullptr)) {
+                                  fastCast<const planar::Simplex>(rawRoomShape.get()) != nullptr)) {
     roomShape = rawRoomShape->boundingOctagon();
     if (roomShape == nullptr) {
       logger::warn("restrain_shape: cannot convert room shape Simplex to IntOctagon");
@@ -633,8 +634,8 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree90Degree::completeShape(
     if (!currentNode->boundingShape->intersects(*boundingShape)) {
       continue;
     }
-    if (auto* currentLeaf = dynamic_cast<Leaf*>(currentNode)) {
-      auto* currentObject = dynamic_cast<SearchTreeObject*>(currentLeaf->object);
+    if (auto* currentLeaf = currentNode->isLeaf ? static_cast<Leaf*>(currentNode) : nullptr) {
+      auto* currentObject = fastCast<SearchTreeObject>(currentLeaf->object);
       int shapeIndex = currentLeaf->shapeIndexInObject;
       bool isObstacle = currentObject->isTraceObstacle(netNumber, shapeIndex);
       bool sameLayer = currentObject->shapeLayer(shapeIndex) == roomLayer;
@@ -647,7 +648,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree90Degree::completeShape(
         for (const IncompleteRoomPtr& currentRoom : result) {
           auto currentShape = std::static_pointer_cast<const planar::IntBox>(currentRoom->getShape());
           if (currentShape->overlaps(*currentObjectShape)) {
-            if (dynamic_cast<CompleteFreeSpaceExpansionRoom*>(currentObject) != nullptr &&
+            if (fastCast<CompleteFreeSpaceExpansionRoom>(currentObject) != nullptr &&
                 ignoreShape != nullptr) {
               planar::IntBoxPtr intersection = currentShape->intersection(*currentObjectShape);
               if (ignoreShape->contains(*intersection)) {

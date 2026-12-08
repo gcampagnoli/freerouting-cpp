@@ -1,4 +1,5 @@
 // Port of app.freerouting.core.library.Padstack and Padstacks
+#include "freerouting/FastCast.hpp"
 #include "freerouting/core/library/Padstack.hpp"
 
 #include "freerouting/core/library/Padstacks.hpp"
@@ -140,8 +141,8 @@ std::vector<DirectionPtr> Padstack::getTraceExitDirections(int layer, double fac
   if (layer < 0 || layer >= boardLayerCount()) return result;
   const ConvexShapePtr& currentShape = shapes_[static_cast<size_t>(layer)];
   if (currentShape == nullptr) return result;
-  if (dynamic_cast<const geometry::planar::IntBox*>(currentShape.get()) == nullptr &&
-      dynamic_cast<const geometry::planar::IntOctagon*>(currentShape.get()) == nullptr) {
+  if (fastCast<const geometry::planar::IntBox>(currentShape.get()) == nullptr &&
+      fastCast<const geometry::planar::IntOctagon>(currentShape.get()) == nullptr) {
     return result;
   }
   auto currentBox = currentShape->boundingBox();

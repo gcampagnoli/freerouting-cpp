@@ -21,6 +21,14 @@ class Area : public std::enable_shared_from_this<Area> {
  public:
   virtual ~Area() = default;
 
+  // Type queries used by fastCast (FastCast.hpp) instead of dynamic_cast: the shape classes use
+  // virtual inheritance, where dynamic_cast walks the class hierarchy comparing type names.
+  // Each returns this area as the named class or nullptr, exactly like dynamic_cast.
+  virtual const TileShape* asTileShape() const { return nullptr; }
+  virtual const IntOctagon* asIntOctagon() const { return nullptr; }
+  virtual const IntBox* asIntBox() const { return nullptr; }
+  virtual const Simplex* asSimplex() const { return nullptr; }
+
   /// True if the area contains no point.
   virtual bool isEmpty() const = 0;
 

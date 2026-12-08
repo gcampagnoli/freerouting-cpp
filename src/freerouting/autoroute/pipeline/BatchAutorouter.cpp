@@ -1,3 +1,4 @@
+#include "freerouting/FastCast.hpp"
 #include "freerouting/autoroute/pipeline/BatchAutorouter.hpp"
 
 #include "freerouting/autoroute/RoutingFailureLog.hpp"
@@ -265,7 +266,7 @@ std::vector<Item*> BatchAutorouter::getAutorouteItems(RoutingBoard& routingBoard
   for (;;) {
     auto currentObject = routingBoard.itemList.readObject(it);
     if (!currentObject) break;
-    auto* currentItem = dynamic_cast<Item*>(currentObject.get());
+    auto* currentItem = fastCast<Item>(currentObject.get());
     if (currentItem == nullptr || !currentItem->isConnectableType()) continue;
     if (currentItem->isRoutable() || handledItems.count(currentItem) > 0) continue;
     bool needsRouting = false;

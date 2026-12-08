@@ -1,4 +1,5 @@
 // Port of app.freerouting.datastructures.ShapeTree
+#include "freerouting/FastCast.hpp"
 #include "freerouting/datastructures/ShapeTree.hpp"
 
 #include "freerouting/geometry/planar/IntOctagon.hpp"
@@ -14,7 +15,7 @@
 namespace freerouting::datastructures {
 
 void ShapeTree::TreeNode::setBoundingShape(geometry::planar::RegularTileShapePtr shape) {
-  boundingOctagon = dynamic_cast<const geometry::planar::IntOctagon*>(shape.get());
+  boundingOctagon = fastCast<const geometry::planar::IntOctagon>(shape.get());
   boundingShape = std::move(shape);
 }
 
@@ -66,7 +67,8 @@ std::vector<ShapeTree::Leaf*> ShapeTree::toArrayUnlocked() const {
   result.reserve(static_cast<size_t>(this->leafCount));
   const TreeNode* currentNode = this->root.get();
   for (;;) {
-    while (auto inner = dynamic_cast<const InnerNode*>(currentNode)) {
+    while (currentNode != nullptr && !currentNode->isLeaf) {
+      auto inner = static_cast<const InnerNode*>(currentNode);
       currentNode = inner->firstChild.get();
     }
     result.push_back(const_cast<Leaf*>(static_cast<const Leaf*>(currentNode)));

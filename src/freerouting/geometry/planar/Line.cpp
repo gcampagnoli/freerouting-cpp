@@ -204,7 +204,7 @@ bool Line::fastEquals(const Line& other) const {
 }
 
 DirectionPtr Line::direction() const {
-  std::call_once(dirOnce_, [this] {
+  datastructures::callOnce(dirOnce_, [this] {
     if (!dir_) {
       VectorPtr d = b->differenceBy(*a);
       dir_ = Direction::getInstance(*d);

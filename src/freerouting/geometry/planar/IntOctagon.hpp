@@ -1,6 +1,7 @@
 #pragma once
 // Port of app.freerouting.geometry.planar.IntOctagon
 
+#include "freerouting/datastructures/OnceFlag.hpp"
 #include "freerouting/geometry/planar/IntPoint.hpp"
 #include "freerouting/geometry/planar/RegularTileShape.hpp"
 #include "freerouting/geometry/planar/ShapeBoundingDirections.hpp"
@@ -14,6 +15,7 @@ namespace freerouting::geometry::planar {
 /// Convex shape whose border lines are horizontal, vertical or diagonal (45 degree).
 class IntOctagon final : public RegularTileShape {
  public:
+  const IntOctagon* asIntOctagon() const override { return this; }
   /// Reusable instance of an empty octagon.
   static const IntOctagonPtr& EMPTY();
 
@@ -158,7 +160,7 @@ class IntOctagon final : public RegularTileShape {
   std::string toString() const;
 
  private:
-  mutable std::once_flag simplexOnce_;
+  mutable datastructures::OnceFlag simplexOnce_;
   mutable SimplexPtr precalculatedToSimplex_;
 };
 

@@ -1,5 +1,6 @@
 ﻿// Port of app.freerouting.board.optimize.TraceShover
 
+#include "freerouting/FastCast.hpp"
 #include "freerouting/board/optimize/TraceShover.hpp"
 
 #include "freerouting/board/actions/DrillItemMover.hpp"
@@ -329,7 +330,7 @@ bool TraceShover::checkUncached(const TileShapePtr& traceShape, const ShapeEntry
     board_.setShoveFailingObstacle(shapeEntries.getFoundObstacle());
     return false;
   }
-  const bool isOrthogonalMode = dynamic_cast<const IntBox*>(traceShape.get()) != nullptr;
+  const bool isOrthogonalMode = fastCast<const IntBox>(traceShape.get()) != nullptr;
   for (;;) {
     std::shared_ptr<PolylineTrace> currentSubstituteTrace = shapeEntries.nextSubstituteTracePiece();
     if (!currentSubstituteTrace) break;
@@ -410,7 +411,7 @@ bool TraceShover::insert(const TileShapePtr& traceShape, const ShapeEntrySide* f
   }
   bool tailsExistBefore = board_.containsTraceTails(obstacles, netNumbers);
   shapeEntries.cutoutTraces(obstacles);
-  const bool isOrthogonalMode = dynamic_cast<const IntBox*>(traceShape.get()) != nullptr;
+  const bool isOrthogonalMode = fastCast<const IntBox>(traceShape.get()) != nullptr;
   for (;;) {
     std::shared_ptr<PolylineTrace> currentSubstituteTrace = shapeEntries.nextSubstituteTracePiece();
     if (!currentSubstituteTrace) break;
