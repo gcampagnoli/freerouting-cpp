@@ -34,7 +34,8 @@ cmake --build build
 ```
 
 On Gentoo the package is in the [gentoo-mcp-lab](https://github.com/gcampagnoli/gentoo-mcp-lab)
-overlay as `sci-electronics/freerouting-cpp` (USE `gui`, `test`).
+overlay as `sci-electronics/freerouting-cpp`. The default build is headless (CLI only, no X or
+Wayland dependencies); USE `gui` adds the gtkmm 4 front end.
 
 ## Usage
 
