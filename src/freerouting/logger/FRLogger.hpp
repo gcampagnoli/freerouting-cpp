@@ -1,7 +1,9 @@
 #pragma once
 // Minimal port of app.freerouting.logger.FRLogger.
 // The Java version writes through log4j and keeps a LogEntries list for the GUI;
-// here messages go to stderr. The structured trace API is kept so that routing
+// here messages go to stderr with the log4j2 console layout of the Java version
+// ("yyyy-MM-dd HH:mm:ss.SSS LEVEL  message", local time).
+// The structured trace API is kept so that routing
 // code can be ported unchanged; it is a no-op unless tracing is enabled.
 
 #include <exception>

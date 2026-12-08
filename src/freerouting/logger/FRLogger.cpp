@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -14,10 +15,32 @@ bool g_enabled = true;
 LogLevel g_level = LogLevel::Info;
 std::mutex g_mutex;
 
+/// Local time as "yyyy-MM-dd HH:mm:ss.SSS" (log4j2 %d{yyyy-MM-dd HH:mm:ss.SSS}).
+std::string timestamp() {
+  auto now = std::chrono::system_clock::now();
+  std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+  long long millis =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+  std::tm local{};
+#ifdef _WIN32
+  localtime_s(&local, &seconds);
+#else
+  localtime_r(&seconds, &local);
+#endif
+  char buffer[48];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d.%03lld", local.tm_year + 1900,
+                local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec, millis);
+  return buffer;
+}
+
+/// Same layout as the Java log4j2 console appender: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-6level %msg%n".
 void write(LogLevel lvl, const char* tag, const std::string& msg) {
   if (!g_enabled || lvl < g_level) return;
+  std::string stamp = timestamp();
+  char level[8];
+  std::snprintf(level, sizeof(level), "%-6s", tag);
   std::lock_guard<std::mutex> lock(g_mutex);
-  std::cerr << '[' << tag << "] " << msg << '\n';
+  std::cerr << stamp << ' ' << level << ' ' << msg << '\n';
 }
 }  // namespace
 

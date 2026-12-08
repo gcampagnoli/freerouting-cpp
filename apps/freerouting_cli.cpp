@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
 
     io::BoardReadResult readResult = io::specctra::DsnReader::readBoard(designBytes, nullptr, nullptr, designName);
     if (!readResult.isSuccess() || readResult.board == nullptr) {
-      std::cerr << "error: couldn't read '" << designPath << "': " << readResult.detail << "\n";
+      Log::error("Couldn't read '" + designPath + "': " + readResult.detail);
       return 1;
     }
     std::shared_ptr<board::facade::RoutingBoard> board = readResult.board;
@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
 
     std::ofstream out(outputPath, std::ios::binary);
     if (!out) {
-      std::cerr << "error: cannot write '" << outputPath << "'\n";
+      Log::error("Cannot write '" + outputPath + "'");
       return 1;
     }
     std::string sessionName = job.name;
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
                  "; session written to '" + outputPath + "'.");
     return 0;
   } catch (const std::exception& e) {
-    std::cerr << "error: " << e.what() << "\n";
+    Log::error("Routing of '" + designPath + "' failed", &e);
     return 1;
   }
 }
