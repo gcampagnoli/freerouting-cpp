@@ -18,6 +18,7 @@ void ShapeTree::TreeNode::setBoundingShape(geometry::planar::RegularTileShapePtr
   boundingOctagon = fastCast<const geometry::planar::IntOctagon>(shape.get());
   if (boundingOctagon != nullptr) octagonBounds = boundingOctagon->bounds();
   boundingShape = std::move(shape);
+  if (parent != nullptr) parent->childBoundsChanged(this);
 }
 
 

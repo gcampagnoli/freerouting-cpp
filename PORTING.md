@@ -288,7 +288,10 @@ CLI session file); none of them exists in Java.
   them next to the node, so the `MinAreaTree` search and the 45 degree `completeShape` do not
   follow a pointer per node; `completeShape` refreshes the query bounds whenever it shrinks its
   bounding shape. `IntOctagon`/`IntBox` intersection compares the box bounds directly instead of
-  allocating `toIntOctagon()`.
+  allocating `toIntOctagon()`. Each `InnerNode` also keeps copies of its children's bounds
+  (`setFirstChild` / `setSecondChild` and `setBoundingShape` keep them in sync): the searches test
+  a child on the parent's copy and load the child node only if it has to be visited (the cache
+  misses on the node loads were the largest cost of the maze search on Linux).
 - `fastCast` also covers the expansion rooms (`CompleteExpansionRoom`, `FreeSpaceExpansionRoom`,
   `IncompleteFreeSpaceExpansionRoom`, `ObstacleExpansionRoom`) and the expandable objects
   (`ExpansionDoor`, `TargetItemExpansionDoor`, `ExpansionDrill`, `DrillPage`).

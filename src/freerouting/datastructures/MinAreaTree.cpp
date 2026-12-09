@@ -91,6 +91,9 @@ void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
     onNodeVisited();
     // IntOctagon.intersects(IntOctagon) is symmetric, so the direct call gives the same result as
     // the double dispatch of boundingShape->intersects(shape).
+    // Port only: a child whose bounds (copied in its parent) miss the shape is not pushed, so its
+    // node is never loaded; Java pushes it and discards it when popped. Same leaves in the same
+    // order. Null children are still pushed: popping one ends the search, as in Java.
     bool intersects = octagon != nullptr && currentNode->boundingOctagon != nullptr
                           ? currentNode->octagonBounds.intersects(octagonBounds)
                           : currentNode->boundingShape->intersects(static_cast<const Shape&>(shape));
@@ -99,8 +102,16 @@ void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
         result.push_back(static_cast<Leaf*>(currentNode));
       } else {
         auto inner = static_cast<InnerNode*>(currentNode);
-        stack.push_back(inner->firstChild.get());
-        stack.push_back(inner->secondChild.get());
+        TreeNode* first = inner->firstChild.get();
+        if (first == nullptr || octagon == nullptr || !inner->firstChildHasBounds ||
+            inner->firstChildBounds.intersects(octagonBounds)) {
+          stack.push_back(first);
+        }
+        TreeNode* second = inner->secondChild.get();
+        if (second == nullptr || octagon == nullptr || !inner->secondChildHasBounds ||
+            inner->secondChildBounds.intersects(octagonBounds)) {
+          stack.push_back(second);
+        }
       }
     }
   }
@@ -124,15 +135,15 @@ void MinAreaTree::insertUnlocked(const LeafPtr& leaf) {
   auto newNode = std::make_shared<InnerNode>(newBounds, currentParent);
   if (currentParent != nullptr) {
     if (leafToReplace == currentParent->firstChild.get()) {
-      currentParent->firstChild = newNode;
+      currentParent->setFirstChild(newNode);
     } else {
-      currentParent->secondChild = newNode;
+      currentParent->setSecondChild(newNode);
     }
   }
   leafToReplace->parent = newNode.get();
   leaf->parent = newNode.get();
-  newNode->firstChild = leafToReplacePtr;
-  newNode->secondChild = leaf;
+  newNode->setFirstChild(leafToReplacePtr);
+  newNode->setSecondChild(leaf);
   if (root.get() == leafToReplace) root = newNode;
 }
 
@@ -232,15 +243,15 @@ void MinAreaTree::removeLeafUnlocked(Leaf* leaf) {
   if (grandParent == nullptr) {
     root = otherLeaf;
   } else if (grandParent->secondChild.get() == parent) {
-    grandParent->secondChild = otherLeaf;
+    grandParent->setSecondChild(otherLeaf);
   } else if (grandParent->firstChild.get() == parent) {
-    grandParent->firstChild = otherLeaf;
+    grandParent->setFirstChild(otherLeaf);
   } else {
     FRLogger::warn("MinAreaTree.remove_leaf: grandParent inconsistent");
   }
   parent->parent = nullptr;
-  parent->firstChild = nullptr;
-  parent->secondChild = nullptr;
+  parent->setFirstChild(nullptr);
+  parent->setSecondChild(nullptr);
   parent->setBoundingShape(nullptr);
   parentHold.reset();
   InnerNode* nodeToRecalculate = grandParent;

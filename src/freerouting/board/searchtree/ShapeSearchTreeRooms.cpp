@@ -431,10 +431,16 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
       auto* inner = static_cast<InnerNode*>(currentNode);
       TreeNode* first = inner->firstChild.get();
       TreeNode* second = inner->secondChild.get();
-      if (first != nullptr && nodeIntersects(first)) {
+      // Port only: test the children on the bounds copied in the parent (same result as
+      // nodeIntersects(child), without loading a child node that is not visited).
+      if (first != nullptr && (inner->firstChildHasBounds
+                                   ? inner->firstChildBounds.intersects(boundingBounds)
+                                   : nodeIntersects(first))) {
         stack.push_back(first);
       }
-      if (second != nullptr && nodeIntersects(second)) {
+      if (second != nullptr && (inner->secondChildHasBounds
+                                    ? inner->secondChildBounds.intersects(boundingBounds)
+                                    : nodeIntersects(second))) {
         stack.push_back(second);
       }
     }

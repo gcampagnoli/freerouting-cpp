@@ -69,8 +69,37 @@ class ShapeTree {
       setBoundingShape(std::move(boundingShape));
       this->parent = parent;
     }
+    /// Read only: write through setFirstChild / setSecondChild (keep the child bounds in sync).
     std::shared_ptr<TreeNode> firstChild;
     std::shared_ptr<TreeNode> secondChild;
+    /// Port only: copies of the children's octagonBounds (valid if the flag is set, i.e. the child
+    /// bounds are an IntOctagon). The tree searches test a child on these copies, in the memory of
+    /// the parent they just read, and load a child node only when it has to be visited.
+    geometry::planar::OctagonBounds firstChildBounds;
+    geometry::planar::OctagonBounds secondChildBounds;
+    bool firstChildHasBounds = false;
+    bool secondChildHasBounds = false;
+
+    void setFirstChild(std::shared_ptr<TreeNode> child) {
+      firstChild = std::move(child);
+      copyChildBounds(firstChild.get(), firstChildBounds, firstChildHasBounds);
+    }
+    void setSecondChild(std::shared_ptr<TreeNode> child) {
+      secondChild = std::move(child);
+      copyChildBounds(secondChild.get(), secondChildBounds, secondChildHasBounds);
+    }
+    /// Called by child->setBoundingShape.
+    void childBoundsChanged(const TreeNode* child) {
+      if (child == firstChild.get()) copyChildBounds(child, firstChildBounds, firstChildHasBounds);
+      if (child == secondChild.get()) copyChildBounds(child, secondChildBounds, secondChildHasBounds);
+    }
+
+   private:
+    static void copyChildBounds(const TreeNode* child, geometry::planar::OctagonBounds& bounds,
+                                bool& hasBounds) {
+      hasBounds = child != nullptr && child->boundingOctagon != nullptr;
+      if (hasBounds) bounds = child->octagonBounds;
+    }
   };
 
   class Leaf final : public TreeNode, public std::enable_shared_from_this<Leaf> {
