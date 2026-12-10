@@ -1,0 +1,607 @@
+#include "freerouting/autoroute/study/BoardStudy.hpp"
+
+#include "freerouting/board/facade/BasicBoard.hpp"
+#include "freerouting/board/model/items/Item.hpp"
+#include "freerouting/board/model/items/Pin.hpp"
+#include "freerouting/board/model/structure/Component.hpp"
+#include "freerouting/board/model/structure/LayerStructure.hpp"
+#include "freerouting/board/state/Communication.hpp"
+#include "freerouting/drc/NetIncompletes.hpp"
+#include "freerouting/rules/BoardRules.hpp"
+#include "freerouting/rules/Net.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <ostream>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace freerouting::autoroute::study {
+
+namespace {
+
+using geometry::planar::FloatPoint;
+using board::model::items::Item;
+using board::model::items::Pin;
+
+struct Connection {
+  int net = 0;
+  const std::string* netName = nullptr;
+  FloatPoint from;
+  FloatPoint to;
+  FloatPoint center;
+  double radius = 0;
+  double length = 0;
+  Item* fromItem = nullptr;
+  Item* toItem = nullptr;
+  int foreignPinsInside = 0;
+  int crossings = 0;
+  int touches = 0;
+  int contains = 0;  // circles inside this one
+  int depth = 0;     // circles this one is inside of
+  int intersects = 0;  // circles whose border crosses this one (neither contains the other)
+};
+
+struct PinPoint {
+  FloatPoint center;
+  Item* item;
+};
+
+struct Box {
+  double x0, y0, x1, y1;
+};
+
+class UnionFind {
+ public:
+  explicit UnionFind(size_t n) : parent_(n) {
+    for (size_t i = 0; i < n; i++) parent_[i] = static_cast<int>(i);
+  }
+  int find(int x) {
+    while (parent_[static_cast<size_t>(x)] != x) {
+      int& p = parent_[static_cast<size_t>(x)];
+      p = parent_[static_cast<size_t>(p)];
+      x = p;
+    }
+    return x;
+  }
+  // The smaller index becomes the root: the result does not depend on the order of the unions.
+  void unite(int a, int b) {
+    a = find(a);
+    b = find(b);
+    if (a == b) return;
+    if (a < b) parent_[static_cast<size_t>(b)] = a;
+    else parent_[static_cast<size_t>(a)] = b;
+  }
+
+ private:
+  std::vector<int> parent_;
+};
+
+/// Uniform grid over the board bounds.
+class Grid {
+ public:
+  Grid(const Box& bounds, double cellSize) : bounds_(bounds) {
+    double width = std::max(bounds.x1 - bounds.x0, 1.0);
+    double height = std::max(bounds.y1 - bounds.y0, 1.0);
+    cell_ = std::max({cellSize, width / MAX_CELLS, height / MAX_CELLS, 1.0});
+    nx_ = static_cast<int>(width / cell_) + 1;
+    ny_ = static_cast<int>(height / cell_) + 1;
+  }
+  int nx() const { return nx_; }
+  int ny() const { return ny_; }
+  int cellX(double x) const { return std::clamp(static_cast<int>((x - bounds_.x0) / cell_), 0, nx_ - 1); }
+  int cellY(double y) const { return std::clamp(static_cast<int>((y - bounds_.y0) / cell_), 0, ny_ - 1); }
+  size_t index(int x, int y) const { return static_cast<size_t>(y) * static_cast<size_t>(nx_) + static_cast<size_t>(x); }
+
+ private:
+  static constexpr double MAX_CELLS = 1024;
+  Box bounds_;
+  double cell_;
+  int nx_;
+  int ny_;
+};
+
+double cross(const FloatPoint& o, const FloatPoint& a, const FloatPoint& b) {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+bool samePoint(const FloatPoint& a, const FloatPoint& b) { return a.x == b.x && a.y == b.y; }
+
+/// True if the segments cross in a point inside both; a shared end point is not a crossing.
+bool segmentsCross(const Connection& a, const Connection& b) {
+  if (samePoint(a.from, b.from) || samePoint(a.from, b.to) || samePoint(a.to, b.from) || samePoint(a.to, b.to)) {
+    return false;
+  }
+  double d1 = cross(a.from, a.to, b.from);
+  double d2 = cross(a.from, a.to, b.to);
+  double d3 = cross(b.from, b.to, a.from);
+  double d4 = cross(b.from, b.to, a.to);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+struct Group {
+  int id = 0;
+  std::vector<int> members;
+  double work = 0;
+  int crossings = 0;
+  int foreignPins = 0;
+  int netCount = 0;
+  Box box{0, 0, 0, 0};
+  std::string kind;
+  std::vector<std::pair<std::string, int>> topComponents;
+};
+
+std::string fmt(double value, int decimals) {
+  char buffer[64];
+  std::snprintf(buffer, sizeof buffer, "%.*f", decimals, value);
+  return buffer;
+}
+
+std::string ratio(double whole, double part) { return part > 0 ? fmt(whole / part, 2) + "x" : "-"; }
+
+/// Ranking: value -> number of circles with it, highest value first, several columns per line.
+void writeRanking(std::ostream& out, const char* valueTitle, const std::map<int, int>& frequency, size_t total) {
+  constexpr int COLUMNS = 4;
+  char cell[64];
+  out << " ";
+  for (int c = 0; c < COLUMNS; c++) {
+    std::snprintf(cell, sizeof cell, " %13s %7s %6s", valueTitle, "circles", "cum%");
+    out << cell;
+  }
+  out << "\n";
+  int column = 0;
+  size_t cumulative = 0;
+  out << " ";
+  for (auto it = frequency.rbegin(); it != frequency.rend(); ++it) {
+    cumulative += static_cast<size_t>(it->second);
+    std::snprintf(cell, sizeof cell, " %13d %7d %6.1f", it->first, it->second,
+                  100.0 * static_cast<double>(cumulative) / static_cast<double>(total));
+    out << cell;
+    if (++column == COLUMNS) {
+      column = 0;
+      out << "\n ";
+    }
+  }
+  out << "\n";
+}
+
+std::string percent(double part, double whole) { return whole > 0 ? fmt(100.0 * part / whole, 1) + "%" : "-"; }
+
+/// Groups from the pairs: connected components, ordered by work (largest first), then first member.
+std::vector<Group> buildGroups(const std::vector<Connection>& connections,
+                               const std::vector<std::pair<int, int>>& pairs,
+                               const std::vector<bool>* excluded = nullptr) {
+  UnionFind uf(connections.size());
+  for (const auto& [a, b] : pairs) {
+    if (excluded != nullptr && ((*excluded)[static_cast<size_t>(a)] || (*excluded)[static_cast<size_t>(b)])) continue;
+    uf.unite(a, b);
+  }
+  std::map<int, Group> byRoot;
+  for (size_t i = 0; i < connections.size(); i++) {
+    if (excluded != nullptr && (*excluded)[i]) continue;
+    Group& group = byRoot[uf.find(static_cast<int>(i))];
+    group.members.push_back(static_cast<int>(i));
+    group.work += connections[i].length;
+  }
+  std::vector<Group> groups;
+  groups.reserve(byRoot.size());
+  for (auto& [root, group] : byRoot) groups.push_back(std::move(group));
+  std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
+    if (a.work != b.work) return a.work > b.work;
+    return a.members.front() < b.members.front();
+  });
+  for (size_t i = 0; i < groups.size(); i++) groups[i].id = static_cast<int>(i) + 1;
+  return groups;
+}
+
+/// Makespan of the groups on the given number of workers, longest processing time first.
+double lptMakespan(const std::vector<Group>& groups, int workers) {
+  std::vector<double> load(static_cast<size_t>(workers), 0.0);
+  for (const Group& group : groups) {  // already sorted by work, descending
+    auto least = std::min_element(load.begin(), load.end());
+    *least += group.work;
+  }
+  return *std::max_element(load.begin(), load.end());
+}
+
+}  // namespace
+
+void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& options, std::ostream& out) {
+  auto startTime = std::chrono::steady_clock::now();
+  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  auto mm = [unitsPerMm](double value) { return value / unitsPerMm; };
+
+  // ---- connections: the airlines of every routed net ----
+  std::vector<Connection> connections;
+  int netsWithConnections = 0;
+  int planeNets = 0;
+  int planeConnections = 0;
+  int ignoredNets = 0;
+  rules::Nets& nets = board.rules->nets;
+  for (int netNo = 1; netNo <= nets.maxNetNumber(); netNo++) {
+    rules::Net* net = nets.get(netNo);
+    if (net == nullptr) continue;
+    std::vector<Item*> items = board.getConnectableItems(netNo);
+    if (items.size() < 2) continue;
+    drc::NetIncompletes incompletes(netNo, items, board);
+    if (incompletes.count() == 0) continue;
+    if (net->isIgnoredByAutorouter()) {
+      ignoredNets++;
+      continue;
+    }
+    if (net->containsPlane()) {
+      planeNets++;
+      planeConnections += incompletes.count();
+      continue;
+    }
+    netsWithConnections++;
+    for (const drc::AirLine& line : incompletes.getIncompletes()) {
+      Connection c;
+      c.net = netNo;
+      c.netName = &net->name;
+      c.from = line.fromCorner;
+      c.to = line.toCorner;
+      c.center = FloatPoint((c.from.x + c.to.x) / 2, (c.from.y + c.to.y) / 2);
+      c.length = c.from.distance(c.to);
+      c.radius = c.length / 2;
+      c.fromItem = line.fromItem;
+      c.toItem = line.toItem;
+      connections.push_back(c);
+    }
+  }
+  const size_t n = connections.size();
+
+  out << "Board study\n===========\n";
+  out << "Signal layers: " << board.layerStructure->signalLayerCount() << " of " << board.getLayerCount() << "\n";
+  out << "Routed nets with open connections: " << netsWithConnections << ", connections: " << n << "\n";
+  out << "Excluded: plane nets " << planeNets << " (" << planeConnections << " connections), ignored nets "
+      << ignoredNets << "\n";
+  if (n == 0) {
+    out << "Nothing to route.\n";
+    return;
+  }
+
+  // ---- grids ----
+  Box bounds{connections[0].center.x, connections[0].center.y, connections[0].center.x, connections[0].center.y};
+  std::vector<double> diameters;
+  diameters.reserve(n);
+  for (const Connection& c : connections) {
+    bounds.x0 = std::min(bounds.x0, c.center.x - c.radius);
+    bounds.y0 = std::min(bounds.y0, c.center.y - c.radius);
+    bounds.x1 = std::max(bounds.x1, c.center.x + c.radius);
+    bounds.y1 = std::max(bounds.y1, c.center.y + c.radius);
+    diameters.push_back(c.length);
+  }
+  std::nth_element(diameters.begin(), diameters.begin() + static_cast<long>(n / 2), diameters.end());
+  const Grid grid(bounds, diameters[n / 2]);
+
+  // ---- foreign pins inside the circles ----
+  {
+    std::vector<std::vector<PinPoint>> pinCells(static_cast<size_t>(grid.nx()) * static_cast<size_t>(grid.ny()));
+    for (Pin* pin : board.getPins()) {
+      FloatPoint center = pin->getCenter()->toFloat();
+      if (center.x < bounds.x0 || center.x > bounds.x1 || center.y < bounds.y0 || center.y > bounds.y1) continue;
+      pinCells[grid.index(grid.cellX(center.x), grid.cellY(center.y))].push_back(PinPoint{center, pin});
+    }
+    for (Connection& c : connections) {
+      double r2 = c.radius * c.radius * (1 - 1e-9);
+      for (int y = grid.cellY(c.center.y - c.radius); y <= grid.cellY(c.center.y + c.radius); y++) {
+        for (int x = grid.cellX(c.center.x - c.radius); x <= grid.cellX(c.center.x + c.radius); x++) {
+          for (const PinPoint& p : pinCells[grid.index(x, y)]) {
+            if (p.item == c.fromItem || p.item == c.toItem || p.item->containsNet(c.net)) continue;
+            if (p.center.distanceSquare(c.center) < r2) c.foreignPinsInside++;
+          }
+        }
+      }
+    }
+  }
+
+  // ---- pairs: touching circles, nesting, crossing airlines ----
+  std::vector<std::pair<int, int>> touchPairs;
+  std::vector<std::pair<int, int>> crossPairs;
+  {
+    struct CellRange {
+      int x0, y0, x1, y1;
+    };
+    std::vector<CellRange> ranges(n);
+    std::vector<std::vector<int>> cells(static_cast<size_t>(grid.nx()) * static_cast<size_t>(grid.ny()));
+    for (size_t i = 0; i < n; i++) {
+      const Connection& c = connections[i];
+      CellRange r{grid.cellX(c.center.x - c.radius), grid.cellY(c.center.y - c.radius),
+                  grid.cellX(c.center.x + c.radius), grid.cellY(c.center.y + c.radius)};
+      ranges[i] = r;
+      for (int y = r.y0; y <= r.y1; y++) {
+        for (int x = r.x0; x <= r.x1; x++) cells[grid.index(x, y)].push_back(static_cast<int>(i));
+      }
+    }
+    for (int y = 0; y < grid.ny(); y++) {
+      for (int x = 0; x < grid.nx(); x++) {
+        const std::vector<int>& list = cells[grid.index(x, y)];
+        for (size_t a = 0; a < list.size(); a++) {
+          for (size_t b = a + 1; b < list.size(); b++) {
+            int i = list[a];
+            int j = list[b];
+            const CellRange& ri = ranges[static_cast<size_t>(i)];
+            const CellRange& rj = ranges[static_cast<size_t>(j)];
+            // Each pair once: in the first cell both cover.
+            if (std::max(ri.x0, rj.x0) != x || std::max(ri.y0, rj.y0) != y) continue;
+            Connection& ci = connections[static_cast<size_t>(i)];
+            Connection& cj = connections[static_cast<size_t>(j)];
+            double d = ci.center.distance(cj.center);
+            if (d >= ci.radius + cj.radius) continue;
+            touchPairs.emplace_back(i, j);
+            ci.touches++;
+            cj.touches++;
+            if (d + cj.radius <= ci.radius) {
+              ci.contains++;
+              cj.depth++;
+            } else if (d + ci.radius <= cj.radius) {
+              cj.contains++;
+              ci.depth++;
+            } else {
+              ci.intersects++;
+              cj.intersects++;
+            }
+            if (ci.net != cj.net && segmentsCross(ci, cj)) {
+              crossPairs.emplace_back(i, j);
+              ci.crossings++;
+              cj.crossings++;
+            }
+          }
+        }
+      }
+    }
+    std::sort(touchPairs.begin(), touchPairs.end());
+    std::sort(crossPairs.begin(), crossPairs.end());
+  }
+
+  double totalWork = 0;
+  int freeCount = 0;
+  int isolatedCount = 0;
+  int maxDepth = 0;
+  std::vector<int> depthHistogram(5, 0);
+  for (const Connection& c : connections) {
+    totalWork += c.length;
+    if (c.foreignPinsInside == 0 && c.crossings == 0) freeCount++;
+    if (c.touches == 0) isolatedCount++;
+    maxDepth = std::max(maxDepth, c.depth);
+    depthHistogram[static_cast<size_t>(std::min(c.depth, 4))]++;
+  }
+
+  out << "Total airline length: " << fmt(mm(totalWork), 1) << " mm (work proxy below: airline length)\n\n";
+
+  out << "Connections\n-----------\n";
+  out << "Free (no foreign pin in the circle, no crossing): " << freeCount << " (" << percent(freeCount, n) << ")\n";
+  out << "Isolated (circle touches no other circle):        " << isolatedCount << " (" << percent(isolatedCount, n)
+      << ")\n";
+  out << "Crossing pairs (different nets): " << crossPairs.size() << ", touching circle pairs: " << touchPairs.size()
+      << "\n";
+  out << "Nesting depth (circles containing the connection): 0=" << depthHistogram[0] << " 1=" << depthHistogram[1]
+      << " 2=" << depthHistogram[2] << " 3=" << depthHistogram[3] << " 4+=" << depthHistogram[4]
+      << ", max " << maxDepth << "\n\n";
+
+  {
+    std::map<int, int> intersectFrequency;
+    std::map<int, int> containFrequency;
+    size_t intersectingPairs = 0;
+    size_t containingPairs = 0;
+    for (const Connection& c : connections) {
+      intersectFrequency[c.intersects]++;
+      containFrequency[c.contains]++;
+      intersectingPairs += static_cast<size_t>(c.intersects);
+      containingPairs += static_cast<size_t>(c.contains);
+    }
+    out << "Ranking of intersecting circles (borders cross; a pair counts for both circles)\n";
+    out << "  intersecting pairs: " << intersectingPairs / 2 << ", intersections counted per circle: "
+        << intersectingPairs << "\n";
+    writeRanking(out, "intersections", intersectFrequency, n);
+    out << "\nRanking of circles containing other circles completely\n";
+    out << "  containment pairs: " << containingPairs << ", circles containing at least one: "
+        << n - static_cast<size_t>(containFrequency[0]) << ", circles inside at least one: "
+        << n - static_cast<size_t>(depthHistogram[0]) << "\n";
+    writeRanking(out, "contained", containFrequency, n);
+    out << "\n";
+  }
+
+  // ---- groups ----
+  auto sizeSummary = [&](const std::vector<Group>& groups, const char* title) {
+    int buckets[6] = {0, 0, 0, 0, 0, 0};  // 1, 2-3, 4-15, 16-63, 64-255, 256+
+    int large = 0;
+    for (const Group& g : groups) {
+      size_t s = g.members.size();
+      int b = s == 1 ? 0 : s < 4 ? 1 : s < 16 ? 2 : s < 64 ? 3 : s < 256 ? 4 : 5;
+      buckets[b]++;
+      if (static_cast<int>(s) >= options.minGroupSize) large++;
+    }
+    out << title << ": " << groups.size() << " groups; sizes 1:" << buckets[0] << " 2-3:" << buckets[1]
+        << " 4-15:" << buckets[2] << " 16-63:" << buckets[3] << " 64-255:" << buckets[4] << " 256+:" << buckets[5]
+        << "\n";
+    const Group& largest = groups.front();
+    out << "  largest: " << largest.members.size() << " connections (" << percent(largest.members.size(), n)
+        << "), work " << percent(largest.work, totalWork) << "; groups >= " << options.minGroupSize << ": " << large
+        << "\n";
+  };
+
+  std::vector<Group> crossingGroups = buildGroups(connections, crossPairs);
+  std::vector<Group> groups = buildGroups(connections, touchPairs);
+
+  // Group details.
+  std::vector<int> groupOf(n, 0);
+  for (Group& g : groups) {
+    std::set<int> netSet;
+    std::map<std::string, int> componentCount;
+    const Connection& first = connections[static_cast<size_t>(g.members.front())];
+    g.box = Box{first.center.x - first.radius, first.center.y - first.radius, first.center.x + first.radius,
+                first.center.y + first.radius};
+    for (int m : g.members) {
+      groupOf[static_cast<size_t>(m)] = g.id;
+      const Connection& c = connections[static_cast<size_t>(m)];
+      netSet.insert(c.net);
+      g.foreignPins += c.foreignPinsInside;
+      g.box.x0 = std::min(g.box.x0, c.center.x - c.radius);
+      g.box.y0 = std::min(g.box.y0, c.center.y - c.radius);
+      g.box.x1 = std::max(g.box.x1, c.center.x + c.radius);
+      g.box.y1 = std::max(g.box.y1, c.center.y + c.radius);
+      for (Item* item : {c.fromItem, c.toItem}) {
+        int id = item->getComponentId();
+        if (id >= 1 && id <= board.components.count()) componentCount[board.components.get(id)->name]++;
+      }
+    }
+    g.netCount = static_cast<int>(netSet.size());
+    std::vector<std::pair<std::string, int>> sorted(componentCount.begin(), componentCount.end());
+    std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    if (sorted.size() > 3) sorted.resize(3);
+    g.topComponents = std::move(sorted);
+  }
+  for (const auto& [a, b] : crossPairs) groups[static_cast<size_t>(groupOf[static_cast<size_t>(a)] - 1)].crossings++;
+  std::map<std::string, std::pair<int, double>> kinds;  // kind -> connections, work
+  for (Group& g : groups) {
+    int size = static_cast<int>(g.members.size());
+    if (size >= options.minGroupSize) {
+      g.kind = g.crossings >= options.denseCrossingsPerConnection * size ? "dense" : "island";
+    } else if (size == 1 && connections[static_cast<size_t>(g.members.front())].foreignPinsInside == 0) {
+      g.kind = "free";
+    } else {
+      g.kind = "local";
+    }
+    kinds[g.kind].first += size;
+    kinds[g.kind].second += g.work;
+  }
+
+  out << "Groups\n------\n";
+  sizeSummary(crossingGroups, "By crossing airlines");
+  sizeSummary(groups, "By touching circles (spatially separate)");
+  out << "Classes (touching circles): ";
+  for (const char* kind : {"free", "local", "island", "dense"}) {
+    auto it = kinds.find(kind);
+    int count = it == kinds.end() ? 0 : it->second.first;
+    double work = it == kinds.end() ? 0 : it->second.second;
+    out << kind << " " << count << " conn / " << percent(work, totalWork) << " work; ";
+  }
+  out << "\n  free: single connection without conflicts; local: below the critical mass ("
+      << options.minGroupSize << "), solved sequentially;\n"
+      << "  island: separate group above the critical mass; dense: island with >= "
+      << fmt(options.denseCrossingsPerConnection, 2) << " crossings per connection.\n\n";
+
+  out << "Largest groups (touching circles)\n";
+  out << "  id  class   conn  nets  cross  x/conn  fpins   size mm         work    components\n";
+  int shown = 0;
+  for (const Group& g : groups) {
+    if (static_cast<int>(g.members.size()) < options.minGroupSize || shown >= 20) break;
+    shown++;
+    char line[256];
+    std::string size = fmt(mm(g.box.x1 - g.box.x0), 1) + "x" + fmt(mm(g.box.y1 - g.box.y0), 1);
+    std::snprintf(line, sizeof line, "  %-3d %-7s %5zu %5d %6d %7s %6d  %-14s %7s   ", g.id, g.kind.c_str(),
+                  g.members.size(), g.netCount, g.crossings,
+                  fmt(static_cast<double>(g.crossings) / static_cast<double>(g.members.size()), 2).c_str(),
+                  g.foreignPins, size.c_str(), percent(g.work, totalWork).c_str());
+    out << line;
+    for (size_t k = 0; k < g.topComponents.size(); k++) {
+      out << (k > 0 ? ", " : "") << g.topComponents[k].first << "(" << g.topComponents[k].second << ")";
+    }
+    out << "\n";
+  }
+  if (shown == 0) out << "  (none above the critical mass)\n";
+  out << "\n";
+
+  // ---- parallel potential ----
+  out << "Parallel potential (touching circle groups, work proxy)\n";
+  out << "  upper bound (unlimited threads): " << ratio(totalWork, groups.front().work) << "\n";
+  out << "  scheduled, largest first:";
+  for (int workers : {4, 16, 64, 128}) {
+    out << "  " << workers << " thr " << ratio(totalWork, lptMakespan(groups, workers));
+  }
+  out << "\n";
+  out << "  crossing airline groups (not spatially separate: need region locks or speculation):\n";
+  out << "    upper bound " << ratio(totalWork, crossingGroups.front().work) << ";";
+  for (int workers : {4, 16, 64, 128}) {
+    out << "  " << workers << " thr " << ratio(totalWork, lptMakespan(crossingGroups, workers));
+  }
+  out << "\n";
+
+  // Long connections glue zones together: does the largest group split without them?
+  out << "  without the longest connections (routed apart, as backbones or at the end):\n";
+  std::vector<int> byLength(n);
+  for (size_t i = 0; i < n; i++) byLength[i] = static_cast<int>(i);
+  std::stable_sort(byLength.begin(), byLength.end(), [&](int a, int b) {
+    return connections[static_cast<size_t>(a)].length > connections[static_cast<size_t>(b)].length;
+  });
+  for (double fraction : {0.01, 0.02, 0.05, 0.10}) {
+    size_t removed = static_cast<size_t>(std::ceil(fraction * static_cast<double>(n)));
+    std::vector<bool> excluded(n, false);
+    double removedWork = 0;
+    for (size_t k = 0; k < removed && k < n; k++) {
+      excluded[static_cast<size_t>(byLength[k])] = true;
+      removedWork += connections[static_cast<size_t>(byLength[k])].length;
+    }
+    std::vector<Group> rest = buildGroups(connections, touchPairs, &excluded);
+    if (rest.empty()) continue;
+    double restWork = totalWork - removedWork;
+    int large = 0;
+    for (const Group& g : rest) {
+      if (static_cast<int>(g.members.size()) >= options.minGroupSize) large++;
+    }
+    out << "    " << fmt(100 * fraction, 0) << "% (" << removed << " conn, " << percent(removedWork, totalWork)
+        << " work): largest group " << percent(rest.front().work, restWork) << " of the rest, groups >= "
+        << options.minGroupSize << ": " << large << ", bound " << ratio(restWork, rest.front().work) << "\n";
+  }
+  out << "\n";
+
+  // ---- hubs: connections that touch the most circles ----
+  std::vector<int> hubs(n);
+  for (size_t i = 0; i < n; i++) hubs[i] = static_cast<int>(i);
+  std::stable_sort(hubs.begin(), hubs.end(), [&](int a, int b) {
+    return connections[static_cast<size_t>(a)].touches > connections[static_cast<size_t>(b)].touches;
+  });
+  out << "Hub connections (most touching circles)\n";
+  for (size_t k = 0; k < std::min<size_t>(10, n); k++) {
+    const Connection& c = connections[static_cast<size_t>(hubs[k])];
+    out << "  " << *c.netName << ": length " << fmt(mm(c.length), 2) << " mm, touches " << c.touches
+        << ", crossings " << c.crossings << ", contains " << c.contains << ", foreign pins " << c.foreignPinsInside
+        << ", group " << groupOf[static_cast<size_t>(hubs[k])] << "\n";
+  }
+  out << "\n";
+
+  // ---- plan ----
+  double sequentialWork = 0;
+  int sequentialCount = 0;
+  int tasks = 0;
+  double largestTask = 0;
+  for (const Group& g : groups) {
+    if (static_cast<int>(g.members.size()) >= options.minGroupSize) {
+      tasks++;
+      largestTask = std::max(largestTask, g.work);
+    } else {
+      sequentialWork += g.work;
+      sequentialCount += static_cast<int>(g.members.size());
+    }
+  }
+  out << "Plan (what a planned router would do)\n";
+  out << "  1. sequential: " << sequentialCount << " connections in free/local groups ("
+      << percent(sequentialWork, totalWork) << " work), inner circles first, then by conflicts\n";
+  out << "  2. parallel: " << tasks << " group tasks, largest first; largest task "
+      << percent(largestTask, totalWork) << " of the work\n";
+  out << "  3. sequential repair: routes that left their group region, in fixed order\n";
+  double share = totalWork > 0 ? largestTask / totalWork : 0;
+  out << "  verdict: ";
+  if (tasks <= 1 && share > 0.5) {
+    out << "one dominant group; group parallelism cannot help, split it by sector/layer or speculate\n";
+  } else if (share > 0.5) {
+    out << "dominant group (" << percent(largestTask, totalWork)
+        << " of the work); parallel gain limited by it\n";
+  } else if (tasks >= 2) {
+    out << "several separate groups; group parallelism is promising\n";
+  } else {
+    out << "little work above the critical mass; sequential routing is enough\n";
+  }
+
+  double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
+  out << "\nStudy time: " << fmt(seconds * 1000, 1) << " ms\n";
+}
+
+}  // namespace freerouting::autoroute::study

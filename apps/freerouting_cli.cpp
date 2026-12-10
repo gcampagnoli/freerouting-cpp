@@ -7,6 +7,7 @@
 // DSN design without rules file, KiCad sidecars, initial session or routing scope.
 
 #include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
+#include "freerouting/autoroute/study/BoardStudy.hpp"
 #include "freerouting/board/facade/RoutingBoard.hpp"
 #include "freerouting/core/BoardSettingsApplier.hpp"
 #include "freerouting/core/RoutingJob.hpp"
@@ -19,6 +20,7 @@
 #include "freerouting/rules/DifferentialPairDetector.hpp"
 #include "freerouting/settings/SettingsMerger.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -45,7 +47,10 @@ void printUsage() {
                "                            --router.optimizer.enabled=true, --router.fanout.enabled=true)\n"
                "  -mp <n>                   maximum autorouter passes (deprecated alias)\n"
                "  -mt <n>                   0 disables the optimizer (deprecated alias)\n"
-               "  -ll <level>               log level: trace, debug, info, warn, error, off (default info)\n";
+               "  -ll <level>               log level: trace, debug, info, warn, error, off (default info)\n"
+               "  -study <file|->           write the board study report (diagnostic; '-' = stdout);\n"
+               "                            without -do the board is studied, not routed\n"
+               "  -study-min-group <n>      critical mass of a group task in the study (default 16)\n";
 }
 
 std::string readFile(const std::string& path) {
@@ -89,11 +94,17 @@ int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   std::string designPath;
   std::string outputPath;
+  std::string studyPath;
+  autoroute::study::BoardStudyOptions studyOptions;
   for (size_t i = 0; i < args.size(); i++) {
     if (args[i] == "-de" && i + 1 < args.size()) {
       designPath = args[i + 1];
     } else if (args[i] == "-do" && i + 1 < args.size()) {
       outputPath = args[i + 1];
+    } else if (args[i] == "-study" && i + 1 < args.size()) {
+      studyPath = args[i + 1];
+    } else if (args[i] == "-study-min-group" && i + 1 < args.size()) {
+      studyOptions.minGroupSize = std::max(1, std::stoi(args[i + 1]));
     } else if (args[i] == "-ll" && i + 1 < args.size()) {
       std::string level = args[i + 1];
       if (level == "trace") Log::setLevel(freerouting::logger::LogLevel::Trace);
@@ -107,7 +118,7 @@ int main(int argc, char** argv) {
       return 0;
     }
   }
-  if (designPath.empty() || outputPath.empty()) {
+  if (designPath.empty() || (outputPath.empty() && studyPath.empty())) {
     printUsage();
     return 2;
   }
@@ -154,6 +165,20 @@ int main(int argc, char** argv) {
     core::BoardSettingsApplier().applyAll(board.get(), &job);
     prepareBoardConnectivity(*board, *routerSettings);
     captureInitialClearanceBaseline(*board);
+
+    if (!studyPath.empty()) {
+      if (studyPath == "-") {
+        autoroute::study::writeBoardStudy(*board, studyOptions, std::cout);
+      } else {
+        std::ofstream studyOut(studyPath, std::ios::binary);
+        if (!studyOut) {
+          Log::error("Cannot write '" + studyPath + "'");
+          return 1;
+        }
+        autoroute::study::writeBoardStudy(*board, studyOptions, studyOut);
+      }
+      if (outputPath.empty()) return 0;
+    }
 
     job.state = core::RoutingJobState::RUNNING;
     std::unique_ptr<autoroute::pipeline::RoutingPipeline> pipeline =
