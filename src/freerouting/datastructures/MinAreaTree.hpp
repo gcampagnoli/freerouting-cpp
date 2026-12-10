@@ -25,8 +25,10 @@ class MinAreaTree : public ShapeTree {
   std::vector<Leaf*> overlapsUnlocked(const geometry::planar::RegularTileShape& shape) const;
   void overlapsUnlocked(const geometry::planar::RegularTileShape& shape,
                         std::vector<Leaf*>& result) const;
+  /// layerMask: only leaves whose layerMask shares a bit with it (see TreeNode::layerMask).
   void collectOverlapsUnlocked(const geometry::planar::RegularTileShape& shape,
-                               std::vector<Leaf*>& result) const;
+                               std::vector<Leaf*>& result,
+                               uint64_t layerMask = ~uint64_t{0}) const;
 
   /// Hook called for every node visited by an overlap search.
   virtual void onNodeVisited() const {}

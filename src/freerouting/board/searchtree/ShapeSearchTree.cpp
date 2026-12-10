@@ -281,7 +281,7 @@ ObjectSet ShapeSearchTree::overlappingObjects(
   bool is45Degree = fastCast<const IntOctagon>(shape) != nullptr;
   ReentrantReadWriteLock::ReadGuard lock(treeLock());
   std::vector<Leaf*> leaves;
-  collectOverlapsUnlocked(*bounds, leaves);
+  collectOverlapsUnlocked(*bounds, leaves, layerBit(layer));  // same leaves after the layer test
   for (Leaf* currentLeaf : leaves) {
     SearchTreeObject* currentObject = asObject(currentLeaf->object);
     int shapeIndex = currentLeaf->shapeIndexInObject;
@@ -401,7 +401,7 @@ void ShapeSearchTree::overlappingTreeEntriesUnlocked(const ConvexShape* shape, i
   }
   std::vector<Leaf*> tmpList;
   bool is45Degree = fastCast<const IntOctagon>(shape) != nullptr;
-  collectOverlapsUnlocked(*bounds, tmpList);
+  collectOverlapsUnlocked(*bounds, tmpList, layerBit(layer));  // same leaves after the layer test
   size_t keptCount = 0;
   for (size_t leafIndex = 0; leafIndex < tmpList.size(); leafIndex++) {
     Leaf* currentLeaf = tmpList[leafIndex];
@@ -486,7 +486,7 @@ void ShapeSearchTree::overlappingTreeEntriesWithClearanceUnlocked(
   };
   std::vector<Leaf*> tmpList;
   std::vector<EntrySortedByClearance> sortedItems;
-  collectOverlapsUnlocked(*offsetBounds, tmpList);
+  collectOverlapsUnlocked(*offsetBounds, tmpList, layerBit(layer));  // same leaves after the layer test
   size_t keptCount = 0;
   for (size_t leafIndex = 0; leafIndex < tmpList.size(); leafIndex++) {
     Leaf* currentLeaf = tmpList[leafIndex];
@@ -1008,6 +1008,12 @@ ShapeSearchTree::TileShapes ShapeSearchTree90Degree::offsetShapes(const Polyline
     shapes[static_cast<size_t>(j - fromNo)] = polyline.offsetBox(halfWidth, j);
   }
   return shapes;
+}
+
+int ShapeSearchTree::storedShapeLayer(const datastructures::ShapeTree::Storable& object,
+                                      int index) const {
+  const auto* treeObject = fastCast<const SearchTreeObject>(&object);
+  return treeObject != nullptr ? treeObject->shapeLayer(index) : -1;
 }
 
 }  // namespace freerouting::board::searchtree

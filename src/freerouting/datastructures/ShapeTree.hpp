@@ -6,6 +6,7 @@
 #include "freerouting/geometry/planar/OctagonBounds.hpp"
 #include "freerouting/geometry/planar/PlanarFwd.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -59,6 +60,10 @@ class ShapeTree {
     /// Port only: copy of the borders of boundingOctagon (valid if boundingOctagon != nullptr), so
     /// the tree searches test intersection on data next to the node without a pointer chase.
     geometry::planar::OctagonBounds octagonBounds;
+    /// Port only: bit l set if a leaf of this subtree may lie on layer l (all bits: unknown layer
+    /// or layer >= 64). Searches for one layer skip subtrees without its bit; those leaves would
+    /// be discarded by the layer test anyway.
+    uint64_t layerMask = ~uint64_t{0};
     bool isLeaf = false;
     void setBoundingShape(geometry::planar::RegularTileShapePtr shape);
   };
@@ -144,6 +149,11 @@ class ShapeTree {
 
   int size() const;
 
+  /// Port only: the layerMask bit of layer (all bits for a negative layer or layer >= 64).
+  static uint64_t layerBit(int layer) {
+    return layer >= 0 && layer < 64 ? uint64_t{1} << layer : ~uint64_t{0};
+  }
+
   /// Logs depth statistics of the tree.
   void statistics(const std::string& message) const;
 
@@ -159,6 +169,8 @@ class ShapeTree {
 
   /// Inserts shape number index of object; nullptr if the object has no such shape.
   LeafPtr insert(Storable& object, int index);
+  /// Port only: layer of shape number index of object, -1 if unknown (layerMask of its leaf).
+  virtual int storedShapeLayer(const Storable& object, int index) const { return -1; }
   /// Inserts leaf into the tree (subclass strategy).
   virtual void insertLeaf(const LeafPtr& leaf) = 0;
 

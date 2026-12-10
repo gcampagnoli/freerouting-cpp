@@ -71,7 +71,7 @@ void MinAreaTree::overlapsUnlocked(const RegularTileShape& shape,
 }
 
 void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
-                                          std::vector<Leaf*>& result) const {
+                                          std::vector<Leaf*>& result, uint64_t layerMask) const {
   if (!this->root) return;
   ThreadScratchStacks& pool = scratchStacks();
   std::vector<TreeNode*>& stack = pool.acquire();
@@ -89,6 +89,7 @@ void MinAreaTree::collectOverlapsUnlocked(const RegularTileShape& shape,
     stack.pop_back();
     if (currentNode == nullptr) break;  // Java: pop() returning null ends the loop
     onNodeVisited();
+    if ((currentNode->layerMask & layerMask) == 0) continue;
     // IntOctagon.intersects(IntOctagon) is symmetric, so the direct call gives the same result as
     // the double dispatch of boundingShape->intersects(shape).
     // Port only: a child whose bounds (copied in its parent) miss the shape is not pushed, so its
@@ -145,6 +146,11 @@ void MinAreaTree::insertUnlocked(const LeafPtr& leaf) {
   newNode->setFirstChild(leafToReplacePtr);
   newNode->setSecondChild(leaf);
   if (root.get() == leafToReplace) root = newNode;
+  newNode->layerMask = leafToReplace->layerMask | leaf->layerMask;
+  for (InnerNode* ancestor = newNode->parent; ancestor != nullptr; ancestor = ancestor->parent) {
+    if ((ancestor->layerMask & leaf->layerMask) == leaf->layerMask) break;  // ancestors contain it too
+    ancestor->layerMask |= leaf->layerMask;
+  }
 }
 
 namespace {
@@ -254,6 +260,11 @@ void MinAreaTree::removeLeafUnlocked(Leaf* leaf) {
   parent->setSecondChild(nullptr);
   parent->setBoundingShape(nullptr);
   parentHold.reset();
+  for (InnerNode* ancestor = grandParent; ancestor != nullptr; ancestor = ancestor->parent) {
+    uint64_t mask = ancestor->firstChild->layerMask | ancestor->secondChild->layerMask;
+    if (mask == ancestor->layerMask) break;
+    ancestor->layerMask = mask;
+  }
   InnerNode* nodeToRecalculate = grandParent;
   while (nodeToRecalculate != nullptr) {
     RegularTileShapePtr newBounds = nodeToRecalculate->secondChild->boundingShape->unionWith(

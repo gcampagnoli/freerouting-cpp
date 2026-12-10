@@ -292,6 +292,12 @@ CLI session file); none of them exists in Java.
   (`setFirstChild` / `setSecondChild` and `setBoundingShape` keep them in sync): the searches test
   a child on the parent's copy and load the child node only if it has to be visited (the cache
   misses on the node loads were the largest cost of the maze search on Linux).
+- `TreeNode::layerMask`: bit l set if a leaf of the subtree lies on layer l (leaf: the layer of its
+  shape, `ShapeSearchTree::storedShapeLayer`; inner node: OR of the children, updated on insert and
+  remove). There is one tree for all layers, so the searches for one layer (the 45 degree
+  `completeShape` and the `ShapeSearchTree` overlap searches) skip the subtrees without that
+  layer. Their leaves would fail the layer test, which comes first and has no side effects, so the
+  results are the same. Layers >= 64 or unknown use all bits.
 - `fastCast` also covers the expansion rooms (`CompleteExpansionRoom`, `FreeSpaceExpansionRoom`,
   `IncompleteFreeSpaceExpansionRoom`, `ObstacleExpansionRoom`) and the expandable objects
   (`ExpansionDoor`, `TargetItemExpansionDoor`, `ExpansionDrill`, `DrillPage`).

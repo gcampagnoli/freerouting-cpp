@@ -172,6 +172,7 @@ class ShapeSearchTree : public datastructures::MinAreaTree {
                                         const geometry::planar::TileShapePtr& ignoreShape);
 
  protected:
+  int storedShapeLayer(const datastructures::ShapeTree::Storable& object, int index) const override;
   geometry::planar::ShapePtr drillHoleObstacle(model::items::DrillItem& drillItem) const;
   /// Divides a single large room into sections (Java divideLargeRoom).
   virtual IncompleteRooms divideLargeRoom(IncompleteRooms roomList,

@@ -54,6 +54,7 @@ ShapeTree::LeafPtr ShapeTree::insert(Storable& object, int index) {
     return nullptr;
   }
   auto newLeaf = std::make_shared<Leaf>(&object, index, nullptr, boundingShape);
+  newLeaf->layerMask = layerBit(storedShapeLayer(object, index));
   this->insertLeaf(newLeaf);
   return newLeaf;
 }

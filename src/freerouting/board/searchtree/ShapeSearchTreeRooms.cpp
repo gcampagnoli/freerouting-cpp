@@ -348,6 +348,7 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
   result.push_back(newRoom(startShape, roomLayer, shapeToBeContained));
   // Port only: IntOctagon bounds are intersected directly (same result as the virtual call).
   planar::OctagonBounds boundingBounds = boundingShape->bounds();
+  const uint64_t roomLayerBit = layerBit(roomLayer);
   auto nodeIntersects = [&boundingShape, &boundingBounds](const TreeNode* node) {
     return node->boundingOctagon != nullptr ? node->octagonBounds.intersects(boundingBounds)
                                             : node->boundingShape->intersects(*boundingShape);
@@ -358,6 +359,11 @@ ShapeSearchTree::IncompleteRooms ShapeSearchTree45Degree::completeShape(
     TreeNode* currentNode = popNode(stack);
     if (currentNode == nullptr) {
       break;
+    }
+    // Port only: subtrees without a leaf on the room layer are skipped (their leaves fail the
+    // sameLayer test below, which has no side effects).
+    if ((currentNode->layerMask & roomLayerBit) == 0) {
+      continue;
     }
     if (!nodeIntersects(currentNode)) {
       continue;
