@@ -1120,15 +1120,27 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
           }
         }
       }
-      // Each connection belongs to the zone of the cell of its circle centre.
+      // A connection is local to a zone if both its pins lie in the zone; otherwise it is a backbone
+      // between zones, routed sequentially. The zones run in parallel: by Amdahl the time is the
+      // backbone work plus the largest share a worker gets of the zones.
+      auto zoneOf = [&](const FloatPoint& p) {
+        int x = std::clamp(static_cast<int>((p.x - area.x0) / cell), 0, nx - 1);
+        int y = std::clamp(static_cast<int>((p.y - area.y0) / cell), 0, ny - 1);
+        int k = y * nx + x;
+        return parent[static_cast<size_t>(k)] < 0 ? -1 : find(k);
+      };
       std::map<int, Group> zoneByRoot;
+      size_t backboneCount = 0;
+      double backboneWork = 0;
       for (size_t i = 0; i < n; i++) {
         const Connection& c = connections[i];
-        int x = std::clamp(static_cast<int>((c.center.x - area.x0) / cell), 0, nx - 1);
-        int y = std::clamp(static_cast<int>((c.center.y - area.y0) / cell), 0, ny - 1);
-        int k = y * nx + x;
-        int root = parent[static_cast<size_t>(k)] < 0 ? -1 : find(k);
-        Group& zone = zoneByRoot[root];
+        int fromZone = zoneOf(c.from);
+        if (fromZone < 0 || fromZone != zoneOf(c.to)) {
+          backboneCount++;
+          backboneWork += c.length;
+          continue;
+        }
+        Group& zone = zoneByRoot[fromZone];
         zone.members.push_back(static_cast<int>(i));
         zone.work += c.length;
       }
@@ -1138,7 +1150,27 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
         if (a.work != b.work) return a.work > b.work;
         return a.members.front() < b.members.front();
       });
-      out << "  persistence " << fmt(100 * persistence, 0) << "% of the peak: " << compact(zones, totalWork) << "\n";
+      double localWork = totalWork - backboneWork;
+      int large = 0;
+      for (const Group& z : zones) {
+        if (static_cast<int>(z.members.size()) >= options.minGroupSize) large++;
+      }
+      out << "  persistence " << fmt(100 * persistence, 0) << "% of the peak: " << zones.size() << " zones, >= "
+          << options.minGroupSize << ": " << large << "\n";
+      out << "    local:    " << n - backboneCount << " conn, " << percent(localWork, totalWork) << " of the work";
+      if (!zones.empty()) {
+        out << ", largest zone " << zones.front().members.size() << " conn / " << percent(zones.front().work, totalWork)
+            << " of the work";
+      }
+      out << "\n    backbone: " << backboneCount << " conn, " << percent(backboneWork, totalWork)
+          << " of the work (sequential)\n";
+      out << "    speedup (Amdahl, work proxy): unlimited "
+          << ratio(totalWork, backboneWork + (zones.empty() ? 0.0 : zones.front().work));
+      for (int workers : {4, 16, 64, 128}) {
+        out << ", " << workers << " thr "
+            << ratio(totalWork, backboneWork + (zones.empty() ? 0.0 : lptMakespan(zones, workers)));
+      }
+      out << "\n";
       listGroups(zones, totalWork, 12);
     }
     out << "\n";
