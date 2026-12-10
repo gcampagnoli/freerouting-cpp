@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <ostream>
@@ -45,6 +46,7 @@ struct Connection {
   int contains = 0;  // circles inside this one
   int depth = 0;     // circles this one is inside of
   int intersects = 0;  // circles whose border crosses this one (neither contains the other)
+  double conflictWeight = 0;  // sum of the logistic conflict weights with the other circles
 };
 
 struct PinPoint {
@@ -122,6 +124,105 @@ bool segmentsCross(const Connection& a, const Connection& b) {
   double d3 = cross(b.from, b.to, a.from);
   double d4 = cross(b.from, b.to, a.to);
   return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+enum class CircleRelation { EXTERNAL, EXTERNAL_TANGENT, INTERSECTING, INTERNAL_TANGENT, INTERNAL, COINCIDENT };
+
+struct CirclePair {
+  CircleRelation relation;
+  bool firstIsLarger;  // for the internal relations: the first circle contains the second
+  bool exact;
+};
+
+/// Integer value of a coordinate, if it is one and small enough for the exact predicate.
+bool exactCoordinate(double value, int64_t& result) {
+  constexpr double LIMIT = static_cast<double>(int64_t{1} << 28);
+  if (!(std::abs(value) < LIMIT) || value != std::floor(value)) return false;
+  result = static_cast<int64_t>(value);
+  return true;
+}
+
+/// Sign of D2 - (sqrt(a) + sign * sqrt(b))^2 for integers D2, a, b >= 0 and sign = +1 or -1,
+/// computed without square roots. With coordinates below 2^28 every product fits in 128 bits.
+int compareWithRootSum(__int128 D2, __int128 a, __int128 b, int sign) {
+  // D2 - (a + b + sign * 2 sqrt(ab)) = t - sign * 2 sqrt(ab), with t = D2 - a - b.
+  __int128 t = D2 - a - b;
+  __int128 fourAB = 4 * a * b;
+  if (sign > 0) {  // sign of t - 2 sqrt(ab)
+    if (t < 0) return -1;
+    __int128 s = t * t - fourAB;
+    return s > 0 ? 1 : s < 0 ? -1 : 0;
+  }
+  // sign of t + 2 sqrt(ab)
+  if (t > 0) return 1;
+  __int128 s = fourAB - t * t;
+  return s > 0 ? 1 : s < 0 ? -1 : 0;
+}
+
+/// Relation of the circles with the airlines as diameters. On the line through the centres each
+/// circle spans [-r, +r] around its centre, so the order of the four points (A1 A2 B1 B2 external,
+/// A1 B1 A2 B2 intersecting, A1 B1 B2 A2 internal) depends only on the centre distance d compared
+/// with rA + rB and |rA - rB|. With integer end points the comparison is exact: doubled,
+/// 2d = sqrt(D2), 2rA = sqrt(a), 2rB = sqrt(b) with integer D2, a, b, and the comparisons of square
+/// root sums reduce to integer products (compareWithRootSum). Otherwise a relative tolerance.
+CirclePair classifyCircles(const Connection& first, const Connection& second) {
+  int64_t p[8];
+  bool integral = exactCoordinate(first.from.x, p[0]) && exactCoordinate(first.from.y, p[1]) &&
+                  exactCoordinate(first.to.x, p[2]) && exactCoordinate(first.to.y, p[3]) &&
+                  exactCoordinate(second.from.x, p[4]) && exactCoordinate(second.from.y, p[5]) &&
+                  exactCoordinate(second.to.x, p[6]) && exactCoordinate(second.to.y, p[7]);
+  if (integral) {
+    auto square = [](int64_t v) { return static_cast<__int128>(v) * v; };
+    __int128 a = square(p[2] - p[0]) + square(p[3] - p[1]);
+    __int128 b = square(p[6] - p[4]) + square(p[7] - p[5]);
+    __int128 D2 = square((p[0] + p[2]) - (p[4] + p[6])) + square((p[1] + p[3]) - (p[5] + p[7]));
+    bool firstIsLarger = a >= b;
+    if (D2 == 0 && a == b) return {CircleRelation::COINCIDENT, firstIsLarger, true};
+    int toSum = compareWithRootSum(D2, a, b, 1);
+    if (toSum > 0) return {CircleRelation::EXTERNAL, firstIsLarger, true};
+    if (toSum == 0) return {CircleRelation::EXTERNAL_TANGENT, firstIsLarger, true};
+    int toDifference = compareWithRootSum(D2, a, b, -1);
+    if (toDifference > 0) return {CircleRelation::INTERSECTING, firstIsLarger, true};
+    if (toDifference == 0) return {CircleRelation::INTERNAL_TANGENT, firstIsLarger, true};
+    return {CircleRelation::INTERNAL, firstIsLarger, true};
+  }
+  double d = first.center.distance(second.center);
+  double sum = first.radius + second.radius;
+  double difference = std::abs(first.radius - second.radius);
+  double eps = 1e-9 * sum + 1e-6;
+  bool firstIsLarger = first.radius >= second.radius;
+  if (d > sum + eps) return {CircleRelation::EXTERNAL, firstIsLarger, false};
+  if (d >= sum - eps) return {CircleRelation::EXTERNAL_TANGENT, firstIsLarger, false};
+  if (d > difference + eps) return {CircleRelation::INTERSECTING, firstIsLarger, false};
+  if (d <= eps && difference <= eps) return {CircleRelation::COINCIDENT, firstIsLarger, false};
+  if (d >= difference - eps) return {CircleRelation::INTERNAL_TANGENT, firstIsLarger, false};
+  return {CircleRelation::INTERNAL, firstIsLarger, false};
+}
+
+double logistic(double s) { return 1.0 / (1.0 + std::exp(-s)); }
+
+/// Logistic conflict weight of two circles: z1 = logistic((rA + rB - d) / sigma) is 0.5 at the
+/// external tangency, towards 1 for a deep intersection and towards 0 apart; z2 =
+/// logistic((|rA - rB| - d) / sigma) is 0.5 at the internal tangency and towards 1 for a circle well
+/// inside the other. w = z1 (1 - z2): high for intersecting circles, low for separate or nested
+/// ones, about 0.25 at the borders. A continuous measure, never exactly 0 or 1.
+double conflictWeight(const Connection& first, const Connection& second, double sigma) {
+  double d = first.center.distance(second.center);
+  double z1 = logistic((first.radius + second.radius - d) / sigma);
+  double z2 = logistic((std::abs(first.radius - second.radius) - d) / sigma);
+  return z1 * (1 - z2);
+}
+
+const char* relationName(CircleRelation relation) {
+  switch (relation) {
+    case CircleRelation::EXTERNAL: return "external (near)";
+    case CircleRelation::EXTERNAL_TANGENT: return "external tangent";
+    case CircleRelation::INTERSECTING: return "intersecting";
+    case CircleRelation::INTERNAL_TANGENT: return "internal tangent";
+    case CircleRelation::INTERNAL: return "internal";
+    case CircleRelation::COINCIDENT: return "coincident";
+  }
+  return "?";
 }
 
 struct Group {
@@ -280,6 +381,13 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
   std::nth_element(diameters.begin(), diameters.begin() + static_cast<long>(n / 2), diameters.end());
   const Grid grid(bounds, diameters[n / 2]);
 
+  // Scale of the logistic weight: one routing pitch (trace width plus clearance).
+  double sigma = 2.0 * board.rules->getDefaultTraceHalfWidth(0) + board.rules->clearanceMatrix.getValue(1, 1, 0, false);
+  if (!(sigma > 0)) sigma = std::max(1.0, 0.01 * diameters[n / 2]);
+  // Pairs farther apart than rA + rB + WEIGHT_REACH sigma get a weight below 0.003: not examined.
+  constexpr double WEIGHT_REACH = 6.0;
+  const double reach = WEIGHT_REACH * sigma / 2;  // each circle's box grows by half of it
+
   // ---- foreign pins inside the circles ----
   {
     std::vector<std::vector<PinPoint>> pinCells(static_cast<size_t>(grid.nx()) * static_cast<size_t>(grid.ny()));
@@ -304,6 +412,17 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
   // ---- pairs: touching circles, nesting, crossing airlines ----
   std::vector<std::pair<int, int>> touchPairs;
   std::vector<std::pair<int, int>> crossPairs;
+  struct {
+    size_t intersecting = 0;
+    size_t externalTangent = 0;
+    size_t internalTangent = 0;
+    size_t internal = 0;
+    size_t coincident = 0;
+    size_t exact = 0;        // pairs classified with the exact integer predicate
+    size_t approximate = 0;  // pairs classified with the floating point tolerance
+  } pairCounts;
+  std::vector<std::pair<size_t, double>> weightByRelation(6, {0, 0.0});  // pairs, weight
+  size_t nearMisses = 0;  // separate or tangent circles with a weight >= 0.1
   {
     struct CellRange {
       int x0, y0, x1, y1;
@@ -312,8 +431,9 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
     std::vector<std::vector<int>> cells(static_cast<size_t>(grid.nx()) * static_cast<size_t>(grid.ny()));
     for (size_t i = 0; i < n; i++) {
       const Connection& c = connections[i];
-      CellRange r{grid.cellX(c.center.x - c.radius), grid.cellY(c.center.y - c.radius),
-                  grid.cellX(c.center.x + c.radius), grid.cellY(c.center.y + c.radius)};
+      double extent = c.radius + reach;
+      CellRange r{grid.cellX(c.center.x - extent), grid.cellY(c.center.y - extent),
+                  grid.cellX(c.center.x + extent), grid.cellY(c.center.y + extent)};
       ranges[i] = r;
       for (int y = r.y0; y <= r.y1; y++) {
         for (int x = r.x0; x <= r.x1; x++) cells[grid.index(x, y)].push_back(static_cast<int>(i));
@@ -332,20 +452,41 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
             if (std::max(ri.x0, rj.x0) != x || std::max(ri.y0, rj.y0) != y) continue;
             Connection& ci = connections[static_cast<size_t>(i)];
             Connection& cj = connections[static_cast<size_t>(j)];
-            double d = ci.center.distance(cj.center);
-            if (d >= ci.radius + cj.radius) continue;
+            CirclePair pair = classifyCircles(ci, cj);
+            double w = conflictWeight(ci, cj, sigma);
+            ci.conflictWeight += w;
+            cj.conflictWeight += w;
+            weightByRelation[static_cast<size_t>(pair.relation)].first++;
+            weightByRelation[static_cast<size_t>(pair.relation)].second += w;
+            if (w >= 0.1 && (pair.relation == CircleRelation::EXTERNAL ||
+                             pair.relation == CircleRelation::EXTERNAL_TANGENT)) {
+              nearMisses++;
+            }
+            if (pair.exact) pairCounts.exact++;
+            else pairCounts.approximate++;
+            if (pair.relation == CircleRelation::EXTERNAL) continue;
+            if (pair.relation == CircleRelation::EXTERNAL_TANGENT) {  // 1 point: no conflict
+              pairCounts.externalTangent++;
+              continue;
+            }
             touchPairs.emplace_back(i, j);
             ci.touches++;
             cj.touches++;
-            if (d + cj.radius <= ci.radius) {
-              ci.contains++;
-              cj.depth++;
-            } else if (d + ci.radius <= cj.radius) {
-              cj.contains++;
-              ci.depth++;
-            } else {
+            if (pair.relation == CircleRelation::INTERSECTING) {  // 2 points: probable conflict
+              pairCounts.intersecting++;
               ci.intersects++;
               cj.intersects++;
+            } else {  // internal, internal tangent or coincident
+              if (pair.relation == CircleRelation::COINCIDENT) pairCounts.coincident++;
+              else if (pair.relation == CircleRelation::INTERNAL_TANGENT) pairCounts.internalTangent++;
+              else pairCounts.internal++;
+              if (pair.firstIsLarger) {
+                ci.contains++;
+                cj.depth++;
+              } else {
+                cj.contains++;
+                ci.depth++;
+              }
             }
             if (ci.net != cj.net && segmentsCross(ci, cj)) {
               crossPairs.emplace_back(i, j);
@@ -396,15 +537,89 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
       intersectingPairs += static_cast<size_t>(c.intersects);
       containingPairs += static_cast<size_t>(c.contains);
     }
-    out << "Ranking of intersecting circles (borders cross; a pair counts for both circles)\n";
+    size_t allPairs = n * (n - 1) / 2;
+    size_t internalAll = pairCounts.internal + pairCounts.internalTangent + pairCounts.coincident;
+    size_t external = allPairs - pairCounts.intersecting - pairCounts.externalTangent - internalAll;
+    out << "Circle pairs by common points (order of the points on the line through the centres)\n";
+    out << "  2 points, intersecting (A1 B1 A2 B2), probable conflict: " << pairCounts.intersecting << "\n";
+    out << "  1 point, external tangent, no conflict:                  " << pairCounts.externalTangent << "\n";
+    out << "  1 point, internal tangent:                               " << pairCounts.internalTangent << "\n";
+    out << "  0 points, internal (A1 B1 B2 A2):                        " << pairCounts.internal << "\n";
+    out << "  coincident (same end points):                            " << pairCounts.coincident << "\n";
+    out << "  0 points, external (A1 A2 B1 B2):                        " << external << "\n";
+    out << "  all pairs:                                               " << allPairs << "\n";
+    out << "  pairs examined (bounding boxes overlap): " << pairCounts.exact + pairCounts.approximate
+        << ", exact integer predicate " << pairCounts.exact << ", floating point tolerance "
+        << pairCounts.approximate << "\n\n";
+    out << "Ranking of intersecting circles (2 points; a pair counts for both circles)\n";
     out << "  intersecting pairs: " << intersectingPairs / 2 << ", intersections counted per circle: "
         << intersectingPairs << "\n";
     writeRanking(out, "intersections", intersectFrequency, n);
-    out << "\nRanking of circles containing other circles completely\n";
+    out << "\nRanking of circles containing other circles (internal, internal tangent, coincident)\n";
     out << "  containment pairs: " << containingPairs << ", circles containing at least one: "
         << n - static_cast<size_t>(containFrequency[0]) << ", circles inside at least one: "
         << n - static_cast<size_t>(depthHistogram[0]) << "\n";
     writeRanking(out, "contained", containFrequency, n);
+    out << "\n";
+  }
+
+  // ---- logistic conflict weight ----
+  {
+    out << "Logistic conflict weight\n";
+    out << "  w = z1 (1 - z2), z1 = 1/(1+e^-((rA+rB-d)/s)), z2 = 1/(1+e^-((|rA-rB|-d)/s)), s = trace width + "
+           "clearance = "
+        << fmt(mm(sigma), 3) << " mm\n";
+    out << "  pairs examined within rA+rB+" << fmt(WEIGHT_REACH, 0) << "s, weight by relation:\n";
+    double totalWeight = 0;
+    for (const auto& entry : weightByRelation) totalWeight += entry.second;
+    for (CircleRelation relation : {CircleRelation::INTERSECTING, CircleRelation::EXTERNAL_TANGENT,
+                                    CircleRelation::EXTERNAL, CircleRelation::INTERNAL_TANGENT,
+                                    CircleRelation::INTERNAL, CircleRelation::COINCIDENT}) {
+      const auto& entry = weightByRelation[static_cast<size_t>(relation)];
+      char line[160];
+      std::snprintf(line, sizeof line, "    %-17s pairs %7zu  weight %10.1f (%5.1f%%)  mean %.3f\n",
+                    relationName(relation), entry.first, entry.second,
+                    totalWeight > 0 ? 100 * entry.second / totalWeight : 0.0,
+                    entry.first > 0 ? entry.second / static_cast<double>(entry.first) : 0.0);
+      out << line;
+    }
+    out << "  near misses (separate or tangent, w >= 0.1): " << nearMisses << "\n";
+
+    std::vector<int> byWeight(n);
+    std::vector<int> byCount(n);
+    for (size_t i = 0; i < n; i++) byWeight[i] = byCount[i] = static_cast<int>(i);
+    std::stable_sort(byWeight.begin(), byWeight.end(), [&](int a, int b) {
+      return connections[static_cast<size_t>(a)].conflictWeight > connections[static_cast<size_t>(b)].conflictWeight;
+    });
+    std::stable_sort(byCount.begin(), byCount.end(), [&](int a, int b) {
+      return connections[static_cast<size_t>(a)].intersects > connections[static_cast<size_t>(b)].intersects;
+    });
+    std::vector<int> countRank(n);
+    for (size_t k = 0; k < n; k++) countRank[static_cast<size_t>(byCount[k])] = static_cast<int>(k) + 1;
+    auto weightAt = [&](double q) {
+      size_t k = std::min(n - 1, static_cast<size_t>(q * static_cast<double>(n - 1) + 0.5));
+      return connections[static_cast<size_t>(byWeight[k])].conflictWeight;
+    };
+    out << "  weight per circle: max " << fmt(weightAt(0), 1) << ", 10% " << fmt(weightAt(0.1), 1) << ", median "
+        << fmt(weightAt(0.5), 1) << ", 90% " << fmt(weightAt(0.9), 1) << ", min " << fmt(weightAt(1), 2) << "\n";
+    size_t top = std::max<size_t>(1, n / 10);
+    // Ties in the count: a circle is in the top by count if it has at least the count of the last one.
+    int countThreshold = connections[static_cast<size_t>(byCount[top - 1])].intersects;
+    size_t common = 0;
+    for (size_t k = 0; k < top; k++) {
+      if (connections[static_cast<size_t>(byWeight[k])].intersects >= countThreshold) common++;
+    }
+    out << "  top 10% by weight also in the top 10% by intersection count (ties included): " << common << " of "
+        << top << "\n";
+    out << "  ranking by weight (rank by count in brackets):\n";
+    out << "     #  weight  inters  contains  length mm  (count rank)  net\n";
+    for (size_t k = 0; k < std::min<size_t>(15, n); k++) {
+      const Connection& c = connections[static_cast<size_t>(byWeight[k])];
+      char line[200];
+      std::snprintf(line, sizeof line, "  %4zu %7.1f %7d %9d %10.2f  (%4d)        ", k + 1, c.conflictWeight,
+                    c.intersects, c.contains, mm(c.length), countRank[static_cast<size_t>(byWeight[k])]);
+      out << line << *c.netName << "\n";
+    }
     out << "\n";
   }
 
