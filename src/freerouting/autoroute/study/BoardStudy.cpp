@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <numbers>
 #include <ostream>
 #include <set>
 #include <string>
@@ -197,6 +198,125 @@ CirclePair classifyCircles(const Connection& first, const Connection& second) {
   if (d <= eps && difference <= eps) return {CircleRelation::COINCIDENT, firstIsLarger, false};
   if (d >= difference - eps) return {CircleRelation::INTERNAL_TANGENT, firstIsLarger, false};
   return {CircleRelation::INTERNAL, firstIsLarger, false};
+}
+
+// ---- narrower regions than the circle ----
+
+/// Lens of the circle based beta-skeleton for 0 < beta <= 1: the intersection of the two disks of
+/// diameter L / beta whose borders pass through both end points. beta = 1 is the circle on the
+/// airline; for beta -> 0 the lens thins to the segment. Half width in the middle:
+/// L / (2 beta) (1 - sqrt(1 - beta^2)). As a convex polygon with 2 * arcSamples vertices, inscribed.
+std::vector<FloatPoint> lensPolygon(const Connection& c, double beta, int arcSamples) {
+  std::vector<FloatPoint> polygon;
+  if (c.length <= 0) {
+    polygon.push_back(c.from);
+    return polygon;
+  }
+  double radius = c.length / (2 * beta);
+  double offset = std::sqrt(std::max(0.0, radius * radius - c.radius * c.radius));
+  double nx = -(c.to.y - c.from.y) / c.length;  // unit normal
+  double ny = (c.to.x - c.from.x) / c.length;
+  // The arc on the +n side belongs to the disk centred on the -n side, and the other way round.
+  for (int side = 0; side < 2; side++) {
+    double sign = side == 0 ? -1.0 : 1.0;
+    FloatPoint centre(c.center.x + sign * offset * nx, c.center.y + sign * offset * ny);
+    const FloatPoint& start = side == 0 ? c.from : c.to;
+    const FloatPoint& end = side == 0 ? c.to : c.from;
+    double a0 = std::atan2(start.y - centre.y, start.x - centre.x);
+    double a1 = std::atan2(end.y - centre.y, end.x - centre.x);
+    double delta = a1 - a0;  // the short way: the arc spans 2 asin(beta) <= pi
+    while (delta > std::numbers::pi) delta -= 2 * std::numbers::pi;
+    while (delta <= -std::numbers::pi) delta += 2 * std::numbers::pi;
+    for (int k = 0; k < arcSamples; k++) {
+      double a = a0 + delta * k / arcSamples;
+      polygon.emplace_back(centre.x + radius * std::cos(a), centre.y + radius * std::sin(a));
+    }
+  }
+  return polygon;
+}
+
+/// True if the convex polygons share interior points (separating axis test; touching is no overlap).
+bool convexOverlap(const std::vector<FloatPoint>& a, const std::vector<FloatPoint>& b) {
+  for (const std::vector<FloatPoint>* polygon : {&a, &b}) {
+    size_t count = polygon->size();
+    if (count < 2) continue;
+    for (size_t i = 0; i < count; i++) {
+      const FloatPoint& p = (*polygon)[i];
+      const FloatPoint& q = (*polygon)[(i + 1) % count];
+      double ax = -(q.y - p.y);
+      double ay = q.x - p.x;
+      if (ax == 0 && ay == 0) continue;
+      double minA = INFINITY, maxA = -INFINITY, minB = INFINITY, maxB = -INFINITY;
+      for (const FloatPoint& v : a) {
+        double t = v.x * ax + v.y * ay;
+        minA = std::min(minA, t);
+        maxA = std::max(maxA, t);
+      }
+      for (const FloatPoint& v : b) {
+        double t = v.x * ax + v.y * ay;
+        minB = std::min(minB, t);
+        maxB = std::max(maxB, t);
+      }
+      if (maxA <= minB || maxB <= minA) return false;
+    }
+  }
+  return true;
+}
+
+double pointSegmentDistance(const FloatPoint& p, const FloatPoint& a, const FloatPoint& b) {
+  double dx = b.x - a.x;
+  double dy = b.y - a.y;
+  double lengthSquare = dx * dx + dy * dy;
+  double t = lengthSquare > 0 ? std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSquare, 0.0, 1.0) : 0.0;
+  return p.distance(FloatPoint(a.x + t * dx, a.y + t * dy));
+}
+
+/// Distance between the airlines (0 if they cross or share an end point).
+double segmentDistance(const Connection& a, const Connection& b) {
+  if (segmentsCross(a, b)) return 0;
+  return std::min({pointSegmentDistance(a.from, b.from, b.to), pointSegmentDistance(a.to, b.from, b.to),
+                   pointSegmentDistance(b.from, a.from, a.to), pointSegmentDistance(b.to, a.from, a.to)});
+}
+
+/// The pairs i < j whose boxes overlap and that satisfy overlaps(i, j), sorted.
+template <typename Overlaps>
+std::vector<std::pair<int, int>> overlappingPairs(const std::vector<Box>& boxes, const Box& bounds, double cellSize,
+                                                  Overlaps overlaps) {
+  const Grid grid(bounds, cellSize);
+  struct CellRange {
+    int x0, y0, x1, y1;
+  };
+  std::vector<CellRange> ranges(boxes.size());
+  std::vector<std::vector<int>> cells(static_cast<size_t>(grid.nx()) * static_cast<size_t>(grid.ny()));
+  for (size_t i = 0; i < boxes.size(); i++) {
+    const Box& b = boxes[i];
+    CellRange r{grid.cellX(b.x0), grid.cellY(b.y0), grid.cellX(b.x1), grid.cellY(b.y1)};
+    ranges[i] = r;
+    for (int y = r.y0; y <= r.y1; y++) {
+      for (int x = r.x0; x <= r.x1; x++) cells[grid.index(x, y)].push_back(static_cast<int>(i));
+    }
+  }
+  std::vector<std::pair<int, int>> pairs;
+  for (int y = 0; y < grid.ny(); y++) {
+    for (int x = 0; x < grid.nx(); x++) {
+      const std::vector<int>& list = cells[grid.index(x, y)];
+      for (size_t a = 0; a < list.size(); a++) {
+        for (size_t b = a + 1; b < list.size(); b++) {
+          int i = list[a];
+          int j = list[b];
+          const CellRange& ri = ranges[static_cast<size_t>(i)];
+          const CellRange& rj = ranges[static_cast<size_t>(j)];
+          if (std::max(ri.x0, rj.x0) != x || std::max(ri.y0, rj.y0) != y) continue;  // each pair once
+          const Box& bi = boxes[static_cast<size_t>(i)];
+          const Box& bj = boxes[static_cast<size_t>(j)];
+          if (bi.x1 <= bj.x0 || bj.x1 <= bi.x0 || bi.y1 <= bj.y0 || bj.y1 <= bi.y0) continue;
+          if (overlaps(i, j)) pairs.emplace_back(i, j);
+        }
+      }
+    }
+  }
+  std::sort(pairs.begin(), pairs.end());
+  return pairs;
 }
 
 double logistic(double s) { return 1.0 / (1.0 + std::exp(-s)); }
@@ -764,6 +884,122 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
     out << "    " << fmt(100 * fraction, 0) << "% (" << removed << " conn, " << percent(removedWork, totalWork)
         << " work): largest group " << percent(rest.front().work, restWork) << " of the rest, groups >= "
         << options.minGroupSize << ": " << large << ", bound " << ratio(restWork, rest.front().work) << "\n";
+  }
+  out << "\n";
+
+  // ---- narrower regions and zones from the short connections ----
+  auto compact = [&](const std::vector<Group>& gs, double work) {
+    int large = 0;
+    for (const Group& g : gs) {
+      if (static_cast<int>(g.members.size()) >= options.minGroupSize) large++;
+    }
+    return std::to_string(gs.size()) + " groups, >= " + std::to_string(options.minGroupSize) + ": " +
+           std::to_string(large) + ", largest " + std::to_string(gs.front().members.size()) + " conn / " +
+           percent(gs.front().work, work) + " work, bound " + ratio(work, gs.front().work) + ", 128 thr " +
+           ratio(work, lptMakespan(gs, 128));
+  };
+  auto listGroups = [&](const std::vector<Group>& gs, double work, int maxShown) {
+    int shownGroups = 0;
+    for (const Group& g : gs) {
+      if (static_cast<int>(g.members.size()) < options.minGroupSize || shownGroups >= maxShown) break;
+      shownGroups++;
+      std::map<std::string, int> componentCount;
+      Box box{INFINITY, INFINITY, -INFINITY, -INFINITY};
+      for (int m : g.members) {
+        const Connection& c = connections[static_cast<size_t>(m)];
+        box.x0 = std::min({box.x0, c.from.x, c.to.x});
+        box.y0 = std::min({box.y0, c.from.y, c.to.y});
+        box.x1 = std::max({box.x1, c.from.x, c.to.x});
+        box.y1 = std::max({box.y1, c.from.y, c.to.y});
+        for (Item* item : {c.fromItem, c.toItem}) {
+          int id = item->getComponentId();
+          if (id >= 1 && id <= board.components.count()) componentCount[board.components.get(id)->name]++;
+        }
+      }
+      std::vector<std::pair<std::string, int>> sorted(componentCount.begin(), componentCount.end());
+      std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+      char line[160];
+      std::snprintf(line, sizeof line, "      %5zu conn %7s work  pins in %6.1f x %-6.1f mm  ", g.members.size(),
+                    percent(g.work, work).c_str(), mm(box.x1 - box.x0), mm(box.y1 - box.y0));
+      out << line;
+      for (size_t k = 0; k < std::min<size_t>(4, sorted.size()); k++) {
+        out << (k > 0 ? ", " : "") << sorted[k].first << "(" << sorted[k].second << ")";
+      }
+      out << "\n";
+    }
+  };
+  const double cellSize = diameters[n / 2];
+
+  out << "Narrower regions than the circle (groups of overlapping regions, all connections)\n";
+  out << "  circle, beta 1 (exact):        " << compact(groups, totalWork) << "\n";
+  for (double beta : {1.0, 0.5, 0.25, 0.1}) {
+    std::vector<std::vector<FloatPoint>> lenses(n);
+    std::vector<Box> boxes(n);
+    for (size_t i = 0; i < n; i++) {
+      lenses[i] = lensPolygon(connections[i], beta, 16);
+      Box b{INFINITY, INFINITY, -INFINITY, -INFINITY};
+      for (const FloatPoint& p : lenses[i]) {
+        b.x0 = std::min(b.x0, p.x);
+        b.y0 = std::min(b.y0, p.y);
+        b.x1 = std::max(b.x1, p.x);
+        b.y1 = std::max(b.y1, p.y);
+      }
+      boxes[i] = b;
+    }
+    std::vector<std::pair<int, int>> pairs = overlappingPairs(boxes, bounds, cellSize, [&](int i, int j) {
+      const Connection& ci = connections[static_cast<size_t>(i)];
+      const Connection& cj = connections[static_cast<size_t>(j)];
+      if (ci.center.distance(cj.center) >= ci.radius + cj.radius) return false;  // lenses lie in the circles
+      if (segmentsCross(ci, cj)) return true;  // lenses contain the airlines
+      return convexOverlap(lenses[static_cast<size_t>(i)], lenses[static_cast<size_t>(j)]);
+    });
+    double halfWidth = (1 - std::sqrt(1 - beta * beta)) / (2 * beta);
+    std::vector<Group> gs = buildGroups(connections, pairs);
+    char label[96];
+    std::snprintf(label, sizeof label, "  lens beta %.2f (half width %.3f L): ", beta, halfWidth);
+    out << label << compact(gs, totalWork) << "\n";
+    listGroups(gs, totalWork, 8);
+  }
+  for (int pitches : {1, 4}) {
+    double halfWidth = pitches * sigma / 2;
+    std::vector<Box> boxes(n);
+    for (size_t i = 0; i < n; i++) {
+      const Connection& c = connections[i];
+      boxes[i] = Box{std::min(c.from.x, c.to.x) - halfWidth, std::min(c.from.y, c.to.y) - halfWidth,
+                     std::max(c.from.x, c.to.x) + halfWidth, std::max(c.from.y, c.to.y) + halfWidth};
+    }
+    std::vector<std::pair<int, int>> pairs = overlappingPairs(boxes, bounds, cellSize, [&](int i, int j) {
+      return segmentDistance(connections[static_cast<size_t>(i)], connections[static_cast<size_t>(j)]) <
+             2 * halfWidth;
+    });
+    std::vector<Group> gs = buildGroups(connections, pairs);
+    out << "  corridor " << pitches << " pitch (" << fmt(mm(pitches * sigma), 2) << " mm wide): " << compact(gs, totalWork)
+        << "\n";
+    listGroups(gs, totalWork, 8);
+  }
+  out << "  crossing airlines (beta -> 0):  " << compact(crossingGroups, totalWork) << "\n\n";
+
+  out << "Zones from the short connections (touching circles of the connections up to a length)\n";
+  for (double limitMm : {5.0, 10.0, 20.0, 40.0}) {
+    std::vector<bool> excluded(n, false);
+    size_t kept = 0;
+    double keptWork = 0;
+    for (size_t i = 0; i < n; i++) {
+      excluded[i] = mm(connections[i].length) > limitMm;
+      if (!excluded[i]) {
+        kept++;
+        keptWork += connections[i].length;
+      }
+    }
+    out << "  <= " << fmt(limitMm, 0) << " mm: " << kept << " conn (" << percent(kept, n) << "), "
+        << percent(keptWork, totalWork) << " of the work";
+    if (kept == 0) {
+      out << "\n";
+      continue;
+    }
+    std::vector<Group> gs = buildGroups(connections, touchPairs, &excluded);
+    out << "; " << compact(gs, keptWork) << "\n";
+    listGroups(gs, keptWork, 8);
   }
   out << "\n";
 
