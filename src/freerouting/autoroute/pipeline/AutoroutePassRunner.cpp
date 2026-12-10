@@ -139,6 +139,9 @@ bool AutoroutePassRunner::runSingleThreadImpl(int passNo) {
   std::set<int> keptAwayNetsAttemptedInPass;
   std::vector<NetPassProfile> netProfiles;  // LinkedHashMap by net number, in insertion order
   std::vector<ItemPassProfile> slowItemProfiles;
+  std::vector<LengthClassProfile> lengthProfiles(LENGTH_CLASS_COUNT);
+  const double boardUnitsPerMm =
+      router_.board->communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
   const auto& autorouterSettings = router_.settings->autorouter;
   for (Item* currentItem : autorouteItemList) {
     if (router_.thread->isStopAutoRouterRequested()) break;
@@ -162,6 +165,8 @@ bool AutoroutePassRunner::runSingleThreadImpl(int passNo) {
         rules::Net* routeNet = board.rules->nets.get(currentNetNo);
         if (routeNet != nullptr && routeNet->containsPlane()) router_.profilePlaneItemCount++;
       }
+      // The airline is only shown, not used for routing: cleared here, it tells the connection length.
+      if (profile) router_.airLine.reset();
       int64_t routeItemStart = profile ? nanoTime() : 0;
       PerformanceProfiler::start("autoroute_item");
       rules::Net* currentRouteNet = board.rules->nets.get(currentNetNo);
@@ -206,6 +211,26 @@ bool AutoroutePassRunner::runSingleThreadImpl(int passNo) {
           np->failed++;
         } else {
           np->skipped++;
+        }
+        {
+          std::optional<geometry::planar::FloatLine> line = router_.getAirLine();
+          size_t lengthClass = 0;  // no airline: already connected, skipped or failed before the search
+          if (currentRouteNet != nullptr && currentRouteNet->containsPlane()) {
+            lengthClass = 1;
+          } else if (line) {
+            double lengthMm = line->a.distance(line->b) / boardUnitsPerMm;
+            lengthClass = 2;
+            while (lengthClass < LENGTH_CLASS_COUNT - 1 && lengthMm > LENGTH_CLASS_LIMITS_MM[lengthClass - 2]) {
+              lengthClass++;
+            }
+          }
+          LengthClassProfile& lp = lengthProfiles[lengthClass];
+          lp.totalNanos += itemElapsedNanos;
+          lp.attempts++;
+          lp.ripped += static_cast<int>(rippedItemList.size());
+          if (autorouterResult.state == AutorouteAttemptState::ROUTED) lp.routed++;
+          else if (autorouterResult.state == AutorouteAttemptState::FAILED ||
+                   autorouterResult.state == AutorouteAttemptState::INSERT_ERROR) lp.failed++;
         }
         slowItemProfiles.push_back(ItemPassProfile{itemElapsedNanos, currentNetNo, name,
                                                    simpleClassName(*currentItem), currentItem->getId(),
@@ -295,7 +320,10 @@ bool AutoroutePassRunner::runSingleThreadImpl(int passNo) {
   int currentRipupCost = router_.startRipupCosts * passNo;
   PerformanceProfiler::recordPass(passNo, incompleteCount, passDuration, currentRipupCost);
   router_.logBenchmarkProfile(passNo);
-  if (profile) logPassBreakdownProfile(passNo, netProfiles, slowItemProfiles);
+  if (profile) {
+    logPassBreakdownProfile(passNo, netProfiles, slowItemProfiles);
+    logLengthClassProfile(passNo, lengthProfiles);
+  }
   router_.airLine.reset();
   return routed > 0 || notRouted > 0;
 }
@@ -649,6 +677,28 @@ std::vector<Item*> AutoroutePassRunner::failedNetRipItems(RoutingBoard& board, I
     }
   }
   return result;
+}
+
+void AutoroutePassRunner::logLengthClassProfile(int passNo, const std::vector<LengthClassProfile>& lengthProfiles) {
+  int64_t totalNanos = 0;
+  for (const LengthClassProfile& lp : lengthProfiles) totalNanos += lp.totalNanos;
+  std::string sb = "BENCHMARK_PROFILE_LENGTH pass=" + std::to_string(passNo) + " total_ms=" +
+                   std::to_string(totalNanos / 1000000);
+  char buffer[256];
+  for (size_t c = 0; c < lengthProfiles.size(); c++) {
+    const LengthClassProfile& lp = lengthProfiles[c];
+    std::string label;
+    if (c == 0) label = "no-airline";
+    else if (c == 1) label = "plane";
+    else if (c - 2 < LENGTH_CLASS_LIMITS_MM.size()) label = "<=" + std::to_string(static_cast<int>(LENGTH_CLASS_LIMITS_MM[c - 2])) + "mm";
+    else label = ">" + std::to_string(static_cast<int>(LENGTH_CLASS_LIMITS_MM.back())) + "mm";
+    std::snprintf(buffer, sizeof(buffer), " | %s att=%d ms=%.1f (%.1f%%) avg_ms=%.2f ok=%d fail=%d rip=%d",
+                  label.c_str(), lp.attempts, lp.totalNanos / 1000000.0,
+                  totalNanos > 0 ? 100.0 * static_cast<double>(lp.totalNanos) / static_cast<double>(totalNanos) : 0.0,
+                  lp.attempts > 0 ? lp.totalNanos / 1000000.0 / lp.attempts : 0.0, lp.routed, lp.failed, lp.ripped);
+    sb += buffer;
+  }
+  FRLogger::info(sb);
 }
 
 void AutoroutePassRunner::logPassBreakdownProfile(int passNo, std::vector<NetPassProfile>& netProfiles,

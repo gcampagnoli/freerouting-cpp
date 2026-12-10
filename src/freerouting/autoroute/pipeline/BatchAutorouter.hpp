@@ -18,6 +18,7 @@
 #include "freerouting/geometry/planar/IntBox.hpp"
 #include "freerouting/java_compat.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -165,6 +166,18 @@ class AutoroutePassRunner {
   };
   void logPassBreakdownProfile(int passNo, std::vector<NetPassProfile>& netProfiles,
                                std::vector<ItemPassProfile>& slowItemProfiles);
+  /// Benchmark profile by airline length of the routed connection: no airline, plane net, then the
+  /// length classes up to each limit and above the last.
+  static constexpr std::array<double, 4> LENGTH_CLASS_LIMITS_MM = {5, 10, 20, 40};
+  static constexpr size_t LENGTH_CLASS_COUNT = LENGTH_CLASS_LIMITS_MM.size() + 3;
+  struct LengthClassProfile {
+    int64_t totalNanos = 0;
+    int attempts = 0;
+    int routed = 0;
+    int failed = 0;
+    int ripped = 0;
+  };
+  void logLengthClassProfile(int passNo, const std::vector<LengthClassProfile>& lengthProfiles);
 
   BatchAutorouter& router_;
   std::set<int> previousIncompleteNets_;

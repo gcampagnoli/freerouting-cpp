@@ -901,7 +901,8 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
   auto listGroups = [&](const std::vector<Group>& gs, double work, int maxShown) {
     int shownGroups = 0;
     for (const Group& g : gs) {
-      if (static_cast<int>(g.members.size()) < options.minGroupSize || shownGroups >= maxShown) break;
+      if (shownGroups >= maxShown) break;
+      if (static_cast<int>(g.members.size()) < options.minGroupSize) continue;
       shownGroups++;
       std::map<std::string, int> componentCount;
       Box box{INFINITY, INFINITY, -INFINITY, -INFINITY};
@@ -1002,6 +1003,146 @@ void writeBoardStudy(board::facade::BasicBoard& board, const BoardStudyOptions& 
     listGroups(gs, keptWork, 8);
   }
   out << "\n";
+
+  // ---- zones from the density of the connections ----
+  // Every connection adds a normalized Gaussian (volume 1) centred on its circle, with the circle
+  // radius as standard deviation: peak 1 / (2 pi r^2). Short connections make high narrow peaks,
+  // long ones (backbones) spread thin over the board. The zones are the hills of the sum, separated
+  // by persistence (ToMATo): processing the cells from the highest density down, two hills stay
+  // separate zones only if the lower peak exceeds the saddle between them by the threshold.
+  {
+    Box area{INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (const Connection& c : connections) {
+      area.x0 = std::min({area.x0, c.from.x, c.to.x});
+      area.y0 = std::min({area.y0, c.from.y, c.to.y});
+      area.x1 = std::max({area.x1, c.from.x, c.to.x});
+      area.y1 = std::max({area.y1, c.from.y, c.to.y});
+    }
+    double margin = 2 * unitsPerMm;
+    area = Box{area.x0 - margin, area.y0 - margin, area.x1 + margin, area.y1 + margin};
+    const double cell = std::max({sigma, (area.x1 - area.x0) / 512, (area.y1 - area.y0) / 512});
+    const int nx = static_cast<int>((area.x1 - area.x0) / cell) + 1;
+    const int ny = static_cast<int>((area.y1 - area.y0) / cell) + 1;
+    std::vector<double> density(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0.0);
+    std::vector<double> gx;
+    std::vector<double> gy;
+    for (const Connection& c : connections) {
+      double s = std::max(c.radius, sigma);  // at least one routing pitch
+      double amplitude = 1.0 / (2 * std::numbers::pi * s * s);
+      int x0 = std::max(0, static_cast<int>((c.center.x - 3 * s - area.x0) / cell));
+      int x1 = std::min(nx - 1, static_cast<int>((c.center.x + 3 * s - area.x0) / cell));
+      int y0 = std::max(0, static_cast<int>((c.center.y - 3 * s - area.y0) / cell));
+      int y1 = std::min(ny - 1, static_cast<int>((c.center.y + 3 * s - area.y0) / cell));
+      if (x0 > x1 || y0 > y1) continue;
+      // Separable: exp(-(dx^2 + dy^2) / 2s^2) = exp(-dx^2 / 2s^2) exp(-dy^2 / 2s^2).
+      gx.assign(static_cast<size_t>(x1 - x0 + 1), 0.0);
+      gy.assign(static_cast<size_t>(y1 - y0 + 1), 0.0);
+      for (int x = x0; x <= x1; x++) {
+        double dx = area.x0 + (x + 0.5) * cell - c.center.x;
+        gx[static_cast<size_t>(x - x0)] = std::exp(-dx * dx / (2 * s * s));
+      }
+      for (int y = y0; y <= y1; y++) {
+        double dy = area.y0 + (y + 0.5) * cell - c.center.y;
+        gy[static_cast<size_t>(y - y0)] = amplitude * std::exp(-dy * dy / (2 * s * s));
+      }
+      for (int y = y0; y <= y1; y++) {
+        double fy = gy[static_cast<size_t>(y - y0)];
+        double* row = &density[static_cast<size_t>(y) * static_cast<size_t>(nx)];
+        for (int x = x0; x <= x1; x++) row[x] += fy * gx[static_cast<size_t>(x - x0)];
+      }
+    }
+    // Cells from the highest density down; ties by index (deterministic).
+    std::vector<int> order;
+    order.reserve(density.size());
+    double maxDensity = 0;
+    for (size_t k = 0; k < density.size(); k++) {
+      if (density[k] > 0) order.push_back(static_cast<int>(k));
+      maxDensity = std::max(maxDensity, density[k]);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      double da = density[static_cast<size_t>(a)];
+      double db = density[static_cast<size_t>(b)];
+      return da != db ? da > db : a < b;
+    });
+    out << "Zones from the density of the connections (sum of Gaussians, sigma = circle radius)\n";
+    out << "  grid " << nx << " x " << ny << " cells of " << fmt(mm(cell), 2) << " mm, peak density "
+        << fmt(maxDensity * unitsPerMm * unitsPerMm, 2) << " connections/mm^2\n";
+    for (double persistence : {0.02, 0.05, 0.10, 0.20}) {
+      const double threshold = persistence * maxDensity;
+      std::vector<int> parent(density.size(), -1);  // -1: not processed yet
+      auto find = [&](int x) {
+        while (parent[static_cast<size_t>(x)] != x) {
+          int& p = parent[static_cast<size_t>(x)];
+          p = parent[static_cast<size_t>(p)];
+          x = p;
+        }
+        return x;
+      };
+      for (int cellIndex : order) {
+        int cx = cellIndex % nx;
+        int cy = cellIndex / nx;
+        double level = density[static_cast<size_t>(cellIndex)];
+        // Roots of the processed neighbours; the highest peak (the root is the peak cell) wins.
+        int roots[8];
+        int rootCount = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+          for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            int x = cx + dx;
+            int y = cy + dy;
+            if (x < 0 || y < 0 || x >= nx || y >= ny) continue;
+            int neighbour = y * nx + x;
+            if (parent[static_cast<size_t>(neighbour)] < 0) continue;
+            int root = find(neighbour);
+            bool seen = false;
+            for (int r = 0; r < rootCount; r++) seen = seen || roots[r] == root;
+            if (!seen) roots[rootCount++] = root;
+          }
+        }
+        if (rootCount == 0) {
+          parent[static_cast<size_t>(cellIndex)] = cellIndex;  // a new peak
+          continue;
+        }
+        auto higher = [&](int a, int b) {  // the peak order of the sort
+          double da = density[static_cast<size_t>(a)];
+          double db = density[static_cast<size_t>(b)];
+          return da != db ? da > db : a < b;
+        };
+        int best = roots[0];
+        for (int r = 1; r < rootCount; r++) {
+          if (higher(roots[r], best)) best = roots[r];
+        }
+        parent[static_cast<size_t>(cellIndex)] = best;
+        for (int r = 0; r < rootCount; r++) {
+          // This cell is the saddle: merge the lower hill if it does not rise enough above it.
+          if (roots[r] != best && density[static_cast<size_t>(roots[r])] - level < threshold) {
+            parent[static_cast<size_t>(roots[r])] = best;
+          }
+        }
+      }
+      // Each connection belongs to the zone of the cell of its circle centre.
+      std::map<int, Group> zoneByRoot;
+      for (size_t i = 0; i < n; i++) {
+        const Connection& c = connections[i];
+        int x = std::clamp(static_cast<int>((c.center.x - area.x0) / cell), 0, nx - 1);
+        int y = std::clamp(static_cast<int>((c.center.y - area.y0) / cell), 0, ny - 1);
+        int k = y * nx + x;
+        int root = parent[static_cast<size_t>(k)] < 0 ? -1 : find(k);
+        Group& zone = zoneByRoot[root];
+        zone.members.push_back(static_cast<int>(i));
+        zone.work += c.length;
+      }
+      std::vector<Group> zones;
+      for (auto& [root, zone] : zoneByRoot) zones.push_back(std::move(zone));
+      std::stable_sort(zones.begin(), zones.end(), [](const Group& a, const Group& b) {
+        if (a.work != b.work) return a.work > b.work;
+        return a.members.front() < b.members.front();
+      });
+      out << "  persistence " << fmt(100 * persistence, 0) << "% of the peak: " << compact(zones, totalWork) << "\n";
+      listGroups(zones, totalWork, 12);
+    }
+    out << "\n";
+  }
 
   // ---- hubs: connections that touch the most circles ----
   std::vector<int> hubs(n);
