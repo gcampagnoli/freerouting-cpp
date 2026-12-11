@@ -45,7 +45,10 @@ if(FREEROUTING_USE_MIMALLOC)
   if(mimalloc_VERSION VERSION_LESS 2.0)
     message(FATAL_ERROR "mimalloc >= 2.0 required, found ${mimalloc_VERSION}")
   endif()
-  if(TARGET mimalloc)
+  if(MINGW AND TARGET mimalloc-static)
+    # Static on Windows: the executables must start without MSYS2 on the PATH (MCP clients).
+    set(FREEROUTING_MIMALLOC_TARGET mimalloc-static)
+  elseif(TARGET mimalloc)
     set(FREEROUTING_MIMALLOC_TARGET mimalloc)
   else()
     set(FREEROUTING_MIMALLOC_TARGET mimalloc-static)
@@ -54,6 +57,12 @@ if(FREEROUTING_USE_MIMALLOC)
 endif()
 
 function(freerouting_use_allocator target)
+  if(MINGW)
+    # Self-contained Windows executables: no libstdc++, libgcc, libwinpthread or mimalloc DLLs to
+    # find at start-up (an MCP client launches the server without MSYS2 on the PATH; a missing
+    # DLL ends the process with 0xC0000135 before main).
+    target_link_options(${target} PRIVATE -static)
+  endif()
   if(FREEROUTING_USE_MIMALLOC)
     target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps/mimalloc_override.cpp)
     target_link_libraries(${target} PRIVATE ${FREEROUTING_MIMALLOC_TARGET})
