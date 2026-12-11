@@ -44,6 +44,82 @@ freerouting_cli -de board.dsn -do board.ses
 freerouting_cli -de board.dsn -do board.ses --router.autorouter.max_passes=20 -ll warn
 ```
 
+## Zoned routing (experimental)
+
+`--router.autorouter.zoned=true` routes dense areas of the board in parallel before the rest. This
+is not part of Freerouting: the results differ from the Java router, and the default routing is
+not affected. `freerouting_cli -de board.dsn -study -` prints the zone analysis without routing.
+
+### Zone search
+
+1. **Connections.** The open connections are the rats nest airlines of every net that is routed and
+   is not a plane. Each one is a segment between two pins.
+2. **Density field.** Each connection adds a normalized two-dimensional Gaussian to a density field.
+   - The Gaussian is centred on the midpoint of the airline, the centre of the circle that has the
+     airline as diameter.
+   - Its standard deviation is the circle radius, half the airline length, and never less than one
+     routing pitch (the default trace width plus the clearance).
+   - The amplitude is `1 / (2π σ²)`, so every connection weighs the same. A short connection piles
+     its weight on a small spot; a long one spreads it thinly over a wide area.
+
+   Where many short connections are close together, the field has a hill. A backbone running across
+   the board adds almost nothing anywhere.
+3. **Grid.** The field is sampled on a grid.
+   - Each cell is one pitch wide, or 1/512 of the extent of the pins if that is larger.
+   - The grid extends six pitches beyond the pins.
+   - Each Gaussian is cut at 3σ and computed as the product of an x and a y factor (it is
+     separable), so a connection costs one pass over its square of cells.
+4. **Hills by persistence** (ToMATo-style clustering).
+   - The cells are visited from the highest density down. Equal densities are visited in cell
+     order, so the result is deterministic.
+   - A cell with no visited neighbour (8-neighbourhood) starts a new hill: it is a local maximum.
+   - Otherwise the cell joins the neighbouring hill with the highest peak.
+   - When a cell touches several hills, a lower hill merges into the highest one if its prominence
+     is below `zoned_persistence` × the highest density of the board. The prominence is its peak
+     minus the density of the saddle cell being visited.
+   - Hills that stand out by more than that stay apart. Noise and small bumps are absorbed.
+5. **Local connections and backbones.** Each pin end lies in the hill of its grid cell.
+   - A connection whose two pins lie in the same hill is local to that zone.
+   - Every other connection is a backbone.
+
+   A zone needs at least `zoned_min_connections` local connections.
+6. **Rectangles.**
+   - A zone's area is the bounding box of the pins of its local connections, plus 2 mm on every
+     side, clipped to the board.
+   - Zones whose rectangles overlap are joined (their union box), until no two rectangles overlap.
+   - The connections are then assigned again by rectangle. A connection is local if both pins lie
+     inside the same rectangle. A pin of a backbone that lies inside a rectangle gets a stub there.
+   - Zones left with fewer than `zoned_min_connections` local connections are dropped. The rest are
+     numbered by the lower-left corner of their rectangle, by x and then by y.
+   - With fewer than two zones there is nothing to run in parallel, and the board is routed as a
+     whole.
+
+Settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `zoned_persistence` | 0.2 | Prominence, as a fraction of the highest density, a hill needs to stay a zone of its own. Lower values give more, smaller zones. |
+| `zoned_min_connections` | 16 | Local connections a zone needs. |
+
+### Routing
+
+1. **Stub vias.** A backbone with one pin in a zone is cut at the zone border.
+   - A fixed via (the stub) is placed on the border where the airline leaves the rectangle, in the
+     direction of the other pin.
+   - It is inset by the via radius plus twice the clearance.
+   - If that spot breaks a clearance or touches a pin, nearby spots are tried: along the border,
+     alternating sides, and at each one also up to two steps deeper into the zone.
+2. **Parallel zones.** Each zone is routed by its own thread, largest work first, on a copy of the
+   board. In the copy:
+   - a keepout covers everything outside the rectangle;
+   - the zone's items move to new nets;
+   - every other net is ignored and its copper fixed;
+   - copper outside the rectangle is removed, or made netless if it cannot be deleted.
+3. **Merge.** The traces and vias of each zone are copied back with their original nets, in zone
+   order. The result does not depend on the number of threads.
+4. **Backbones.** The normal routing stage connects what is left, stub to stub. Afterwards, a stub
+   via whose traces all arrive on one layer is removed, as long as the net stays connected.
+
 ## Tests
 
 `tests/data` holds the designs the unit tests use, taken from the Freerouting repository
