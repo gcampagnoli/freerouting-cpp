@@ -358,27 +358,18 @@ int openConnections(RoutingBoard& board, int firstNet, int lastNet) {
   return count;
 }
 
-}  // namespace
+/// The zones and their connections (steps 1 and 2 of the header): zones sorted by rectangle, each
+/// with its local connections and its backbone stubs; zones under minConnections are dropped.
+struct ZoneSearch {
+  std::vector<Connection> connections;
+  std::vector<Zone> zones;
+};
 
-ZonedRouter::ZonedRouter(core::RoutingJob& job) : job_(job) {}
-
-void ZonedRouter::routeZones() {
-  auto started = std::chrono::steady_clock::now();
-  RoutingBoard& board = *job_.board;
-  const settings::AutorouterSettings& autorouterSettings = *job_.routerSettings->autorouter;
-  const double persistence = autorouterSettings.zonedPersistence.value_or(0.2);
-  const int minConnections = autorouterSettings.zonedMinConnections.value_or(16);
-  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
-  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
-  const double pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
-                       board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
-  const double sigma = pitch > 0 ? pitch : 0.25 * unitsPerMm;
-
-  std::vector<Connection> connections = collectConnections(board);
-  if (connections.empty()) {
-    job_.logInfo("Zoned routing: no open connections.");
-    return;
-  }
+ZoneSearch searchZones(RoutingBoard& board, double sigma, double unitsPerMm, double persistence, int minConnections) {
+  ZoneSearch result;
+  std::vector<Connection>& connections = result.connections;
+  connections = collectConnections(board);
+  if (connections.empty()) return result;
 
   // ---- zones and their rectangles ----
   std::vector<std::pair<int, int>> ends = densityZones(connections, sigma, persistence);
@@ -388,7 +379,7 @@ void ZonedRouter::routeZones() {
   }
   const geometry::planar::IntBox& boardBox = *board.getBoundingBox();
   const double margin = 2.0 * unitsPerMm;
-  std::vector<Zone> zones;
+  std::vector<Zone>& zones = result.zones;
   for (auto& [root, zone] : byRoot) {
     if (static_cast<int>(zone.locals.size()) < minConnections) continue;
     Box box{INFINITY, INFINITY, -INFINITY, -INFINITY};
@@ -482,6 +473,33 @@ void ZonedRouter::routeZones() {
   std::sort(zones.begin(), zones.end(), [](const Zone& a, const Zone& b) {
     return a.box.x0 != b.box.x0 ? a.box.x0 < b.box.x0 : a.box.y0 < b.box.y0;
   });
+  return result;
+}
+
+}  // namespace
+
+ZonedRouter::ZonedRouter(core::RoutingJob& job) : job_(job) {}
+
+void ZonedRouter::routeZones() {
+  auto started = std::chrono::steady_clock::now();
+  RoutingBoard& board = *job_.board;
+  const settings::AutorouterSettings& autorouterSettings = *job_.routerSettings->autorouter;
+  const double persistence = autorouterSettings.zonedPersistence.value_or(0.2);
+  const int minConnections = autorouterSettings.zonedMinConnections.value_or(16);
+  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
+  const double pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
+                       board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
+  const double sigma = pitch > 0 ? pitch : 0.25 * unitsPerMm;
+
+  ZoneSearch search = searchZones(board, sigma, unitsPerMm, persistence, minConnections);
+  std::vector<Connection>& connections = search.connections;
+  std::vector<Zone>& zones = search.zones;
+  const geometry::planar::IntBox& boardBox = *board.getBoundingBox();
+  if (connections.empty()) {
+    job_.logInfo("Zoned routing: no open connections.");
+    return;
+  }
   if (zones.size() < 2) {
     job_.logInfo("Zoned routing: " + std::to_string(zones.size()) + " zone(s) with at least " +
                  std::to_string(minConnections) + " local connections; routing the board as a whole.");
@@ -763,6 +781,67 @@ void ZonedRouter::cleanupStubs() {
   job_.logInfo("Zoned routing: " + std::to_string(removed) + " stub vias removed (traces on one layer), " +
                std::to_string(kept) + " kept.");
   stubViaIds_.clear();
+}
+
+ZoneSearchSummary findZones(board::facade::RoutingBoard& board, double persistence, int minConnections,
+                            bool includeNets) {
+  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
+  const double pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
+                       board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
+  const double sigma = pitch > 0 ? pitch : 0.25 * unitsPerMm;
+  ZoneSearch search = searchZones(board, sigma, unitsPerMm, persistence, minConnections);
+
+  ZoneSearchSummary summary;
+  summary.openConnections = static_cast<int>(search.connections.size());
+  std::vector<int> touched(search.connections.size(), 0);  // 1 local, 2 backbone
+  for (size_t z = 0; z < search.zones.size(); z++) {
+    const Zone& zone = search.zones[z];
+    ZoneSummary out;
+    out.id = static_cast<int>(z) + 1;
+    out.x0Mm = zone.box.x0 / unitsPerMm;
+    out.y0Mm = zone.box.y0 / unitsPerMm;
+    out.x1Mm = zone.box.x1 / unitsPerMm;
+    out.y1Mm = zone.box.y1 / unitsPerMm;
+    out.localConnections = static_cast<int>(zone.locals.size());
+    out.backbones = static_cast<int>(zone.stubs.size());
+    double cx = 0;
+    double cy = 0;
+    std::set<int> nets;
+    for (int i : zone.locals) {
+      const Connection& c = search.connections[static_cast<size_t>(i)];
+      cx += (c.a.x + c.b.x) / 2;
+      cy += (c.a.y + c.b.y) / 2;
+      out.airlineLengthMm += c.length / unitsPerMm;
+      nets.insert(c.net);
+      touched[static_cast<size_t>(i)] = 1;
+    }
+    for (const Stub& stub : zone.stubs) {
+      nets.insert(search.connections[static_cast<size_t>(stub.connection)].net);
+      if (touched[static_cast<size_t>(stub.connection)] == 0) touched[static_cast<size_t>(stub.connection)] = 2;
+    }
+    if (!zone.locals.empty()) {
+      out.centreXMm = cx / static_cast<double>(zone.locals.size()) / unitsPerMm;
+      out.centreYMm = cy / static_cast<double>(zone.locals.size()) / unitsPerMm;
+    } else {
+      out.centreXMm = (out.x0Mm + out.x1Mm) / 2;
+      out.centreYMm = (out.y0Mm + out.y1Mm) / 2;
+    }
+    out.netCount = static_cast<int>(nets.size());
+    if (includeNets) {
+      for (int net : nets) {
+        const rules::Net* n = board.rules->nets.get(net);
+        if (n != nullptr) out.nets.push_back(n->name);
+      }
+    }
+    summary.zones.push_back(std::move(out));
+  }
+  for (int t : touched) {
+    if (t == 1) summary.localConnections++;
+    else if (t == 2) summary.backboneConnections++;
+    else summary.unzonedConnections++;
+  }
+  return summary;
 }
 
 }  // namespace freerouting::autoroute::zoned

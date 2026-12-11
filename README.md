@@ -12,6 +12,7 @@ what is not ported yet.
 
 - Router core, autorouter, optimizer, DSN reader and SES writer: ported.
 - `freerouting_cli`: command line router.
+- `freerouting_mcp`: Model Context Protocol server (stdio) for AI assistants.
 - `freerouting_gui`: gtkmm 4 front end — placeholder, the Java GUI is not ported yet.
 
 ## Building
@@ -118,11 +119,58 @@ Settings:
    - a keepout covers everything outside the rectangle;
    - the zone's items move to new nets;
    - every other net is ignored and its copper fixed;
-   - copper outside the rectangle is removed, or made netless if it cannot be deleted.
+   - copper outside the rectangle is removed (user fixed copper included); pins outside lose
+     their nets, except the pins of plane nets.
 3. **Merge.** The traces and vias of each zone are copied back with their original nets, in zone
    order. The result does not depend on the number of threads.
 4. **Backbones.** The normal routing stage connects what is left, stub to stub. Afterwards, a stub
    via whose traces all arrive on one layer is removed, as long as the net stays connected.
+
+## MCP server
+
+`freerouting_mcp` lets AI assistants (Claude Desktop, Cursor, Cline) route boards through the
+[Model Context Protocol](https://modelcontextprotocol.io). It is the C++ counterpart of the local
+mode of the Java MCP server ([docs/API/MCP.md](https://github.com/freerouting/freerouting/blob/master/docs/API/MCP.md),
+option B): JSON-RPC 2.0 over stdio, one message per line, everything local. Logs go to stderr.
+
+```json
+{
+  "mcpServers": {
+    "freerouting-cpp": { "command": "/usr/bin/freerouting_mcp", "args": ["-ll", "warn"] }
+  }
+}
+```
+
+The tools keep the Java names. Where Java bridges its REST API, the C++ server keeps sessions and
+jobs in the process. REST style tools accept their arguments flat or nested under `path`, `query`
+and `body` like the Java tools, and return `{status, contentType, body}`.
+
+| Tool | |
+|---|---|
+| `autoroute_board` | One turn: `filePath` or `fileContent`, `outputFormats` (`SES`, `DRC_SUMMARY`), `timeoutSeconds`, `routerSettings`; `outputPath` (C++ only) writes the SES to a file instead of returning it. |
+| `create_session`, `list_sessions`, `get_session_details` | Sessions. |
+| `enqueue_job`, `list_jobs` | Jobs of a session. |
+| `upload_job_input_from_local_file`, `upload_job_input_file` | Design of a job: a local path, or Base64 in `data`. |
+| `update_job_settings`, `get_effective_settings` | Java names (`maxPasses`, `jobTimeoutString`, `optimizerSettings.enabled`, ...) or any router setting as a dotted path, e.g. `{"autorouter.zoned": true}`. |
+| `start_job`, `cancel_job`, `get_job_details` | Routing runs in the background; poll every 2-5 s. |
+| `download_job_output_to_local_file`, `download_job_output_file` | Routed SES: to a local path, or Base64. |
+| `get_job_drc_summary` | Clearance violations and unrouted connections. |
+| `get_system_status`, `encode_base64`, `decode_base64` | Utilities. |
+| `get_board_zones` | C++ only: the zones of the zoned router, without routing. |
+
+`get_board_zones` takes `filePath`, `fileContent` or `jobId`, and optionally `persistence`,
+`minConnections` (defaults: the job's `zoned_persistence` / `zoned_min_connections`, else 0.2 /
+16) and `includeNets`. It returns an array of zones, in the order and numbering of the zoned
+routing log, each with:
+
+- its rectangle (`x0Mm`, `y0Mm`, `x1Mm`, `y1Mm`, `widthMm`, `heightMm`, in board coordinates);
+- its centre;
+- `localConnections` and `backbones`;
+- the airline length;
+- the number of nets, and with `includeNets` their names.
+
+Not ported: the HTTP, SSE and WebSocket transports, authentication, analytics, KiCad JSON and
+`.rules` inputs, and log streaming.
 
 ## Tests
 

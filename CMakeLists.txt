@@ -31,6 +31,8 @@ file(GLOB_RECURSE FREEROUTING_CORE_SOURCES CONFIGURE_DEPENDS
 add_library(freerouting_core STATIC ${FREEROUTING_CORE_SOURCES})
 target_include_directories(freerouting_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(freerouting_core PUBLIC Boost::headers Threads::Threads)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/freerouting/mcp/McpServer.cpp
+  PROPERTIES COMPILE_DEFINITIONS FREEROUTING_CPP_VERSION="${PROJECT_VERSION}")
 
 # mimalloc: the router allocates huge numbers of small, short-lived objects (shared_ptr geometry),
 # which the JVM allocates almost for free. Each executable compiles apps/mimalloc_override.cpp,
@@ -70,6 +72,12 @@ if(FREEROUTING_BUILD_CLI)
   target_link_libraries(freerouting_cli PRIVATE freerouting_core)
   freerouting_use_allocator(freerouting_cli)
   install(TARGETS freerouting_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+  # Model Context Protocol server (stdio), see src/freerouting/mcp/McpServer.hpp.
+  add_executable(freerouting_mcp ${CMAKE_CURRENT_SOURCE_DIR}/apps/freerouting_mcp.cpp)
+  target_link_libraries(freerouting_mcp PRIVATE freerouting_core)
+  freerouting_use_allocator(freerouting_mcp)
+  install(TARGETS freerouting_mcp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 if(FREEROUTING_BUILD_GUI)

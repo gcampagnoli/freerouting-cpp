@@ -3,22 +3,15 @@
 //
 //   freerouting_cli -de <design.dsn> -do <session.ses> [--router.<path>=<value> ...] [-mp n] [-mt n]
 //
-// The board preparation follows HeadlessRoutingSession.Builder.prepare() of the Java version for a
-// DSN design without rules file, KiCad sidecars, initial session or routing scope.
+// The board preparation is core::prepareDsnJob (HeadlessSession.hpp).
 
 #include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
 #include "freerouting/autoroute/study/BoardStudy.hpp"
 #include "freerouting/board/facade/RoutingBoard.hpp"
-#include "freerouting/core/BoardSettingsApplier.hpp"
+#include "freerouting/core/HeadlessSession.hpp"
 #include "freerouting/core/RoutingJob.hpp"
-#include "freerouting/drc/ClearanceBaseline.hpp"
-#include "freerouting/drc/DesignRulesChecker.hpp"
-#include "freerouting/io/BoardReadResult.hpp"
-#include "freerouting/io/specctra/DsnReader.hpp"
 #include "freerouting/io/specctra/SesWriter.hpp"
 #include "freerouting/logger/FRLogger.hpp"
-#include "freerouting/rules/DifferentialPairDetector.hpp"
-#include "freerouting/settings/SettingsMerger.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -61,31 +54,6 @@ std::string readFile(const std::string& path) {
   std::ostringstream ss;
   ss << in.rdbuf();
   return ss.str();
-}
-
-/// HeadlessRoutingSession.prepareBoardConnectivity (DSN design).
-void prepareBoardConnectivity(board::facade::RoutingBoard& board, const settings::RouterSettings& routerSettings) {
-  board.expandBoundingBoxToIncludeAllItems();
-  board.reduceNetsOfRouteItems();
-  bool fixKicadFootprints = routerSettings.fixKicadFootprints.value_or(false);
-  int tiePads[1] = {0};
-  board.connectNetlessPads(false, fixKicadFootprints, tiePads);
-  board.clusterNetTies();
-  rules::DifferentialPairDetector::detectAndRegister(*board.rules);
-}
-
-/// HeadlessRoutingSession.captureInitialClearanceBaseline.
-void captureInitialClearanceBaseline(board::facade::RoutingBoard& board) {
-  std::vector<drc::ClearanceViolation> initialViolations = drc::DesignRulesChecker(board).getAllClearanceViolations();
-  board.preExistingClearanceViolationsCount = static_cast<int>(initialViolations.size());
-  int unfixable = 0;
-  for (const drc::ClearanceViolation& v : initialViolations) {
-    if (v.isUnfixable()) {
-      unfixable++;
-    }
-  }
-  board.unfixableClearanceViolationsCount = unfixable;
-  board.clearanceBaseline = std::make_shared<drc::ClearanceBaseline>(initialViolations);
 }
 
 }  // namespace
@@ -137,45 +105,23 @@ int main(int argc, char** argv) {
     job.name = designName;
     job.shortName = std::filesystem::path(designPath).stem().string();
 
-    // Settings: defaults < DSN file < command line.
-    settings::SettingsMerger merger;
-    merger.addOrReplaceSource(std::make_shared<settings::sources::DefaultSettingsSource>());
-    {
-      std::istringstream dsnStream(designBytes);
-      merger.addOrReplaceSource(std::make_shared<settings::sources::DsnFileSettings>(dsnStream, designName));
-    }
-    merger.addOrReplaceSource(std::make_shared<settings::sources::CliSettings>(args));
-    auto routerSettings = std::make_shared<settings::RouterSettings>(merger.merge());
-    job.routerSettings = routerSettings;
-
-    io::BoardReadResult readResult = io::specctra::DsnReader::readBoard(designBytes, nullptr, nullptr, designName);
-    if (!readResult.isSuccess() || readResult.board == nullptr) {
-      Log::error("Couldn't read '" + designPath + "': " + readResult.detail);
+    std::string error;
+    if (!core::prepareDsnJob(job, designBytes, designName, args, error)) {
+      Log::error("Couldn't read '" + designPath + "': " + error);
       return 1;
     }
-    std::shared_ptr<board::facade::RoutingBoard> board = readResult.board;
-    job.board = board;
-
-    int boardLayerCount = board->getLayerCount();
-    if (routerSettings->getLayerCount() != boardLayerCount) {
-      routerSettings->setLayerCount(boardLayerCount);
-    }
-    routerSettings->applyBoardSpecificOptimizations(*board);
-    routerSettings->applyNetClassExclusions(board.get());
-    core::BoardSettingsApplier().applyAll(board.get(), &job);
-    prepareBoardConnectivity(*board, *routerSettings);
-    captureInitialClearanceBaseline(*board);
+    board::facade::RoutingBoard& board = *job.board;
 
     if (!studyPath.empty()) {
       if (studyPath == "-") {
-        autoroute::study::writeBoardStudy(*board, studyOptions, std::cout);
+        autoroute::study::writeBoardStudy(board, studyOptions, std::cout);
       } else {
         std::ofstream studyOut(studyPath, std::ios::binary);
         if (!studyOut) {
           Log::error("Cannot write '" + studyPath + "'");
           return 1;
         }
-        autoroute::study::writeBoardStudy(*board, studyOptions, studyOut);
+        autoroute::study::writeBoardStudy(board, studyOptions, studyOut);
       }
       if (outputPath.empty()) return 0;
     }

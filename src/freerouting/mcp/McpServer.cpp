@@ -1,0 +1,1000 @@
+#include "freerouting/mcp/McpServer.hpp"
+
+#include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
+#include "freerouting/autoroute/zoned/ZonedRouter.hpp"
+#include "freerouting/board/facade/RoutingBoard.hpp"
+#include "freerouting/core/HeadlessSession.hpp"
+#include "freerouting/core/RoutingJob.hpp"
+#include "freerouting/core/scoring/BoardStatistics.hpp"
+#include "freerouting/io/specctra/SesWriter.hpp"
+#include "freerouting/logger/FRLogger.hpp"
+#include "freerouting/settings/RouterSettings.hpp"
+#include "freerouting/settings/SettingsMerger.hpp"
+
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+#ifndef FREEROUTING_CPP_VERSION
+#define FREEROUTING_CPP_VERSION "0.1.0"
+#endif
+
+namespace freerouting::mcp {
+
+using Clock = std::chrono::system_clock;
+using Log = logger::FRLogger;
+
+struct McpSession {
+  std::string id;
+  std::string host;
+  Clock::time_point createdAt;
+  std::vector<std::string> jobIds;
+};
+
+struct McpJob {
+  std::string id;
+  std::string sessionId;
+  std::string name;
+  std::string inputBytes;
+  std::string inputName;
+  std::vector<std::string> settingsArgs;  // --router.<path>=<value>
+  std::optional<int> timeoutSeconds;
+  Clock::time_point createdAt;
+  std::optional<Clock::time_point> startedAt;
+  std::optional<Clock::time_point> finishedAt;
+
+  std::mutex mutex;  // guards the fields below
+  std::string state = "QUEUED";
+  std::string error;
+  std::string outputSes;
+  Json statistics;
+  Json drcSummary;
+  std::shared_ptr<core::RoutingJob> routingJob;
+  std::atomic<bool> cancelRequested{false};
+  std::thread worker;
+
+  std::string getState() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return state;
+  }
+};
+
+namespace {
+
+std::string newUuid() {
+  static std::mutex mutex;
+  static std::mt19937_64 generator{std::random_device{}() ^
+                                   static_cast<unsigned long long>(Clock::now().time_since_epoch().count())};
+  std::lock_guard<std::mutex> lock(mutex);
+  unsigned long long a = generator();
+  unsigned long long b = generator();
+  a = (a & 0xFFFFFFFFFFFF0FFFULL) | 0x0000000000004000ULL;  // version 4
+  b = (b & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;  // variant 1
+  char buffer[40];
+  std::snprintf(buffer, sizeof buffer, "%08llx-%04llx-%04llx-%04llx-%012llx", a >> 32, (a >> 16) & 0xFFFF, a & 0xFFFF,
+                b >> 48, b & 0xFFFFFFFFFFFFULL);
+  return buffer;
+}
+
+std::string isoTime(Clock::time_point t) {
+  std::time_t seconds = Clock::to_time_t(t);
+  std::tm tm{};
+#ifdef _WIN32
+  gmtime_s(&tm, &seconds);
+#else
+  gmtime_r(&seconds, &tm);
+#endif
+  char buffer[32];
+  std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%SZ", &tm);
+  return buffer;
+}
+
+std::string readFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw std::runtime_error("cannot open '" + path + "'");
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+void writeFile(const std::string& path, const std::string& bytes) {
+  std::ofstream out(path, std::ios::binary);
+  if (!out) throw std::runtime_error("cannot write '" + path + "'");
+  out << bytes;
+  if (!out) throw std::runtime_error("cannot write '" + path + "'");
+}
+
+/// An argument: top level, under path, query or body (the generated REST tools of the Java server
+/// nest them), first match wins.
+const Json& arg(const Json& args, const std::string& key) {
+  if (const Json* v = args.find(key); v != nullptr && !v->isNull()) return *v;
+  for (const char* group : {"path", "body", "query"}) {
+    if (const Json* g = args.find(group); g != nullptr && g->isObject()) {
+      if (const Json* v = g->find(key); v != nullptr && !v->isNull()) return *v;
+    }
+  }
+  static const Json null;
+  return null;
+}
+
+std::string argString(const Json& args, const std::string& key) {
+  const Json& v = arg(args, key);
+  if (v.isString()) return v.asString();
+  if (v.isNumber() || v.isBool()) return v.dump();
+  return "";
+}
+
+std::string valueText(const Json& v) {
+  if (v.isString()) return v.asString();
+  if (v.isArray()) {
+    std::string text;
+    for (const Json& item : v.items()) text += (text.empty() ? "" : ",") + valueText(item);
+    return text;
+  }
+  return v.dump();
+}
+
+void flattenRouter(const Json& value, const std::string& prefix, std::vector<std::string>& out) {
+  if (value.isObject()) {
+    for (const auto& [key, child] : value.members()) flattenRouter(child, prefix.empty() ? key : prefix + "." + key, out);
+  } else if (!prefix.empty()) {
+    out.push_back("--router." + prefix + "=" + valueText(value));
+  }
+}
+
+/// "HH:MM:SS", "MM:SS" or seconds.
+std::optional<int> parseTimeout(const std::string& text) {
+  if (text.empty()) return std::nullopt;
+  int total = 0;
+  std::stringstream ss(text);
+  std::string part;
+  while (std::getline(ss, part, ':')) total = total * 60 + std::stoi(part);
+  return total;
+}
+
+/// Settings of update_job_settings / autoroute_board (Java names, plus router paths) as CLI
+/// arguments; the keys it does not know go to ignored.
+void translateSettings(const Json& settings, std::vector<std::string>& args, std::optional<int>& timeout,
+                       std::vector<std::string>& ignored) {
+  for (const auto& [key, value] : settings.members()) {
+    if (key == "maxPasses") args.push_back("--router.autorouter.max_passes=" + valueText(value));
+    else if (key == "maxThreads") args.push_back("--router.optimizer.max_threads=" + valueText(value));
+    else if (key == "jobTimeoutString") timeout = parseTimeout(valueText(value));
+    else if (key == "timeoutSeconds") timeout = static_cast<int>(value.asNumber());
+    else if (key == "optimizerSettings" && value.isObject()) {
+      for (const auto& [k, v] : value.members()) {
+        if (k == "enabled") args.push_back("--router.optimizer.enabled=" + valueText(v));
+        else if (k == "maxPasses") args.push_back("--router.optimizer.max_passes=" + valueText(v));
+        else if (k == "maxThreads") args.push_back("--router.optimizer.max_threads=" + valueText(v));
+        else ignored.push_back("optimizerSettings." + k);
+      }
+    } else if (key == "router" && value.isObject()) {
+      flattenRouter(value, "", args);
+    } else if (key.find('.') != std::string::npos) {
+      std::string path = key.rfind("router.", 0) == 0 ? key.substr(7) : key;
+      args.push_back("--router." + path + "=" + valueText(value));
+    } else if (value.isObject() && (key == "autorouter" || key == "optimizer" || key == "fanout")) {
+      flattenRouter(value, key, args);
+    } else {
+      ignored.push_back(key);
+    }
+  }
+}
+
+/// Rejects settings the merger does not accept (throws with its message).
+void validateSettings(const std::vector<std::string>& args) {
+  settings::RouterSettings probe;
+  for (const std::string& a : args) {
+    size_t eq = a.find('=');
+    if (a.rfind("--router.", 0) != 0 || eq == std::string::npos) continue;
+    settings::sources::CliSettings::setFieldValue(probe, a.substr(9, eq - 9), a.substr(eq + 1));
+  }
+}
+
+Json statisticsOf(board::facade::RoutingBoard& board) {
+  core::scoring::BoardStatistics stats(board);
+  Json out = Json::object();
+  out.set("totalConnections", stats.connections.maximumCount.value_or(0));
+  out.set("unroutedConnections", stats.connections.incompleteCount.value_or(0));
+  out.set("clearanceViolations", stats.clearanceViolations.totalCount.value_or(0));
+  out.set("traceCount", stats.traces.totalCount.value_or(0));
+  out.set("traceLengthMm", static_cast<double>(stats.traces.totalLengthMm.value_or(0)));
+  out.set("viaCount", stats.vias.totalCount.value_or(0));
+  out.set("netCount", stats.nets.totalCount.value_or(0));
+  out.set("layerCount", stats.layers.totalCount.value_or(0));
+  return out;
+}
+
+Json drcSummaryOf(board::facade::RoutingBoard& board) {
+  core::scoring::BoardStatistics stats(board);
+  Json out = Json::object();
+  out.set("clearanceViolations", stats.clearanceViolations.totalCount.value_or(0));
+  out.set("preExistingViolations", stats.clearanceViolations.preExistingCount.value_or(0));
+  out.set("unfixableViolations", stats.clearanceViolations.unfixableCount.value_or(0));
+  out.set("routerIntroducedViolations", stats.clearanceViolations.routerIntroducedCount.value_or(0));
+  out.set("unroutedConnections", stats.connections.incompleteCount.value_or(0));
+  Json failures = Json::array();
+  if (stats.unroutedNetFailures) {
+    for (const core::scoring::UnroutedNetFailure& f : *stats.unroutedNetFailures) {
+      if (failures.items().size() >= 100) break;
+      failures.push(Json::object({{"net", f.netName}, {"failureType", f.failureType}, {"category", f.category},
+                                  {"description", f.description}}));
+    }
+  }
+  out.set("unroutedNetFailures", failures);
+  return out;
+}
+
+Json restResult(int status, Json body) {
+  return Json::object({{"status", status}, {"contentType", "application/json"}, {"body", std::move(body)}});
+}
+
+Json errorBody(const std::string& message) { return Json::object({{"error", message}}); }
+
+
+// ---- tool schemas ----
+
+Json prop(const char* type, const std::string& description) {
+  return Json::object({{"type", type}, {"description", description}});
+}
+
+Json schema(std::initializer_list<Json::Member> properties, std::vector<std::string> required = {}) {
+  Json s = Json::object({{"type", "object"}});
+  Json props = Json::object();
+  for (const Json::Member& m : properties) props.set(m.first, m.second);
+  s.set("properties", props);
+  if (!required.empty()) {
+    Json req = Json::array();
+    for (const std::string& r : required) req.push(r);
+    s.set("required", req);
+  }
+  return s;
+}
+
+Json restOutputSchema() {
+  return schema({{"status", prop("integer", "HTTP-like status of the operation (200 OK, 202 accepted, 4xx/5xx error).")},
+                 {"contentType", prop("string", "Media type of body.")},
+                 {"body", Json::object({{"description", "The response body."}})}},
+                {"status", "contentType", "body"});
+}
+
+Json tool(const std::string& name, const std::string& description, Json input, Json output) {
+  return Json::object({{"name", name}, {"description", description}, {"inputSchema", std::move(input)},
+                       {"outputSchema", std::move(output)}});
+}
+
+Json jobIdProp() { return prop("string", "Unique identifier of the job (from enqueue_job)."); }
+
+Json settingsProp() {
+  return prop("object",
+              "Router settings. Java names: maxPasses, maxThreads, jobTimeoutString (HH:MM:SS), "
+              "optimizerSettings {enabled, maxPasses, maxThreads}; and any router setting as a dotted path or "
+              "nested object, e.g. {\"autorouter.zoned\": true} or {\"router\": {\"fanout\": {\"enabled\": true}}}.");
+}
+
+Json toolList() {
+  Json tools = Json::array();
+  Json rest = restOutputSchema();
+  tools.push(tool("get_system_status", "Status of the local routing engine (version, jobs, CPU cores).", schema({}), rest));
+  tools.push(tool("create_session", "Creates a routing session. Returns its sessionId.", schema({}), rest));
+  tools.push(tool("list_sessions", "Lists the sessions of this server.", schema({}), rest));
+  tools.push(tool("get_session_details", "Details of a session and its jobs.",
+                  schema({{"sessionId", prop("string", "Session id.")}}, {"sessionId"}), rest));
+  tools.push(tool("enqueue_job", "Creates a routing job in a session. Returns the jobId.",
+                  schema({{"sessionId", prop("string", "Session id (from create_session).")},
+                          {"name", prop("string", "Optional job name.")}},
+                         {"sessionId"}),
+                  rest));
+  tools.push(tool("list_jobs", "Lists the jobs of a session.", schema({{"sessionId", prop("string", "Session id.")}}, {"sessionId"}),
+                  rest));
+  tools.push(tool("upload_job_input_file",
+                  "Uploads the design (Specctra DSN) of a job as Base64 in body.data. Prefer "
+                  "upload_job_input_from_local_file to keep the file out of the context.",
+                  schema({{"jobId", jobIdProp()},
+                          {"data", prop("string", "Base64 encoded DSN file.")},
+                          {"filename", prop("string", "Optional file name.")}},
+                         {"jobId", "data"}),
+                  rest));
+  tools.push(tool("update_job_settings", "Overrides router settings of a job before it starts.",
+                  schema({{"jobId", jobIdProp()}, {"settings", settingsProp()}}, {"jobId", "settings"}), rest));
+  tools.push(tool("get_effective_settings", "The setting overrides and timeout of a job.",
+                  schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("start_job", "Starts routing a job in the background. Poll get_job_details every 2-5 seconds.",
+                  schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("cancel_job", "Asks a running job to stop.", schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("get_job_details",
+                  "State of a job (QUEUED, READY_TO_START, RUNNING, COMPLETED, CANCELLED, TIMED_OUT, FAILED), "
+                  "current pass and, when finished, statistics.",
+                  schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("download_job_output_file", "The routed Specctra session (SES) of a finished job, Base64 in body.data.",
+                  schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("get_job_drc_summary", "Clearance violations and unrouted connections of a finished job.",
+                  schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("autoroute_board",
+                  "Routes a board in one turn: reads the design, routes it within timeoutSeconds and returns "
+                  "statistics, the requested outputs and a DRC summary.",
+                  schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+                          {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+                          {"outputFormats", Json::object({{"type", "array"},
+                                                          {"items", Json::object({{"type", "string"}})},
+                                                          {"description", "SES and/or DRC_SUMMARY (default SES)."}})},
+                          {"outputPath", prop("string", "C++ only: write the SES here instead of returning it.")},
+                          {"timeoutSeconds", prop("integer", "Routing budget in seconds (default 300).")},
+                          {"routerSettings", settingsProp()}}),
+                  rest));
+  tools.push(tool("encode_base64",
+                  "Encodes a UTF-8 text (like a DSN file) into Base64. Use this tool instead of shell commands.",
+                  schema({{"text", prop("string", "The UTF-8 text to encode.")}}, {"text"}),
+                  schema({{"base64", prop("string", "The Base64 string.")}}, {"base64"})));
+  tools.push(tool("decode_base64",
+                  "Decodes a Base64 string (like a routed SES) into UTF-8 text. Use this tool instead of shell commands.",
+                  schema({{"base64", prop("string", "The Base64 string to decode.")}}, {"base64"}),
+                  schema({{"text", prop("string", "The decoded text.")}}, {"text"})));
+  tools.push(tool("upload_job_input_from_local_file",
+                  "Reads a local design file (Specctra DSN) and sets it as the input of a job, without passing "
+                  "its content through the context.",
+                  schema({{"jobId", jobIdProp()}, {"filePath", prop("string", "Absolute or relative path of the DSN file.")}},
+                         {"jobId", "filePath"}),
+                  schema({{"message", prop("string", "What was done.")}}, {"message"})));
+  tools.push(tool("download_job_output_to_local_file",
+                  "Writes the routed session (SES) of a finished job to a local file.",
+                  schema({{"jobId", jobIdProp()}, {"filePath", prop("string", "Where to write the SES file.")}},
+                         {"jobId", "filePath"}),
+                  schema({{"message", prop("string", "What was done.")}}, {"message"})));
+  Json zoneItem = schema(
+      {{"id", prop("integer", "Zone number (the zone N of the zoned routing log).")},
+       {"x0Mm", prop("number", "Rectangle, left (mm, board coordinates).")},
+       {"y0Mm", prop("number", "Rectangle, bottom.")},
+       {"x1Mm", prop("number", "Rectangle, right.")},
+       {"y1Mm", prop("number", "Rectangle, top.")},
+       {"widthMm", prop("number", "Rectangle width.")},
+       {"heightMm", prop("number", "Rectangle height.")},
+       {"centreXMm", prop("number", "Mean midpoint of the local connections, x.")},
+       {"centreYMm", prop("number", "Mean midpoint of the local connections, y.")},
+       {"localConnections", prop("integer", "Connections with both pins in the zone (routed by its thread).")},
+       {"backbones", prop("integer", "Connections leaving the zone (cut at a stub via on the border).")},
+       {"airlineLengthMm", prop("number", "Total airline length of the local connections.")},
+       {"netCount", prop("integer", "Nets with a local connection or a backbone in the zone.")},
+       {"nets", Json::object({{"type", "array"}, {"items", Json::object({{"type", "string"}})},
+                              {"description", "Net names (only with includeNets)."}})}});
+  tools.push(tool("get_board_zones",
+                  "C++ only. The zones of the zoned router (router.autorouter.zoned) for a design, without "
+                  "routing: an array of rectangles with their local connections and backbones.",
+                  schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+                          {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+                          {"jobId", prop("string", "Use the input and settings of this job instead.")},
+                          {"persistence", prop("number", "Hill separation, 0..1 (default zoned_persistence or 0.2).")},
+                          {"minConnections", prop("integer", "Least local connections of a zone (default zoned_min_connections or 16).")},
+                          {"includeNets", prop("boolean", "List the net names of each zone.")}}),
+                  schema({{"design", prop("string", "Design name.")},
+                          {"unit", prop("string", "mm")},
+                          {"persistence", prop("number", "Persistence used.")},
+                          {"minConnections", prop("integer", "Minimum used.")},
+                          {"openConnections", prop("integer", "Open connections of the routed, non plane nets.")},
+                          {"localConnections", prop("integer", "Local to a zone.")},
+                          {"backboneConnections", prop("integer", "Leaving a zone.")},
+                          {"unzonedConnections", prop("integer", "In no zone.")},
+                          {"zones", Json::object({{"type", "array"}, {"items", zoneItem}})}},
+                         {"zones"})));
+  return tools;
+}
+
+}  // namespace
+
+McpServer::McpServer() = default;
+
+McpServer::~McpServer() { shutdown(true); }
+
+void McpServer::shutdown(bool cancel) {
+  std::vector<std::shared_ptr<McpJob>> jobs;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [id, job] : jobs_) jobs.push_back(job);
+  }
+  for (const auto& job : jobs) {
+    if (cancel) {
+      job->cancelRequested = true;
+      std::lock_guard<std::mutex> lock(job->mutex);
+      if (job->routingJob) job->routingJob->thread->requestStop();
+    }
+  }
+  for (const auto& job : jobs) {
+    if (job->worker.joinable()) job->worker.join();
+  }
+}
+
+void McpServer::run(std::istream& in, std::ostream& out) {
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);  // UTF-8 byte order mark
+    if (line.find_first_not_of(" \t") == std::string::npos) continue;
+    Json response;
+    try {
+      Json request = Json::parse(line);
+      if (request.isArray()) {  // JSON-RPC batch
+        Json responses = Json::array();
+        for (const Json& r : request.items()) {
+          Json one = handle(r);
+          if (!one.isNull()) responses.push(one);
+        }
+        if (!responses.items().empty()) response = responses;
+      } else {
+        response = handle(request);
+      }
+    } catch (const std::exception& e) {
+      response = Json::object({{"jsonrpc", "2.0"}, {"id", nullptr},
+                               {"error", Json::object({{"code", -32700}, {"message", e.what()}})}});
+    }
+    if (!response.isNull()) {
+      out << response.dump() << '\n';
+      out.flush();
+    }
+  }
+}
+
+Json McpServer::handle(const Json& request) {
+  const Json* idPtr = request.find("id");
+  bool notification = idPtr == nullptr;
+  Json id = notification ? Json() : *idPtr;
+  auto reply = [&](Json result) {
+    return Json::object({{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}});
+  };
+  auto fail = [&](int code, const std::string& message) {
+    return Json::object({{"jsonrpc", "2.0"}, {"id", id}, {"error", Json::object({{"code", code}, {"message", message}})}});
+  };
+  if (!request.isObject() || !request["method"].isString()) {
+    return notification ? Json() : fail(-32600, "Invalid request");
+  }
+  const std::string& method = request["method"].asString();
+  const Json& params = request["params"];
+  try {
+    if (method == "initialize") return reply(handleInitialize(params));
+    if (method.rfind("notifications/", 0) == 0) return Json();
+    if (notification) return Json();
+    if (method == "ping") return reply(Json::object());
+    if (method == "tools/list") return reply(handleToolsList());
+    if (method == "tools/call") {
+      if (!params["name"].isString()) return fail(-32602, "Missing tool name");
+      bool known = false;
+      const Json tools = toolList();
+      for (const Json& t : tools.items()) known = known || t["name"].asString() == params["name"].asString();
+      if (!known) return fail(-32601, "Unknown tool: " + params["name"].asString());
+      return reply(handleToolsCall(params));
+    }
+    if (method == "resources/list") return reply(Json::object({{"resources", Json::array()}}));
+    if (method == "prompts/list") return reply(Json::object({{"prompts", Json::array()}}));
+    return fail(-32601, "Method not found: " + method);
+  } catch (const std::exception& e) {
+    return notification ? Json() : fail(-32603, e.what());
+  }
+}
+
+Json McpServer::handleInitialize(const Json& params) {
+  const Json& clientInfo = params["clientInfo"];
+  if (clientInfo.isObject()) {
+    std::string name = clientInfo["name"].isString() ? clientInfo["name"].asString() : "Unknown";
+    std::string version = clientInfo["version"].isString() ? clientInfo["version"].asString() : "1.0";
+    std::lock_guard<std::mutex> lock(mutex_);
+    clientInfo_ = name + "/" + version;
+  }
+  std::string protocol = "2024-11-05";
+  if (params["protocolVersion"].isString()) {
+    const std::string& requested = params["protocolVersion"].asString();
+    if (requested == "2025-03-26" || requested == "2025-06-18" || requested == "2024-11-05") protocol = requested;
+  }
+  Json serverInfo = Json::object({{"name", "Freerouting MCP"}, {"version", FREEROUTING_CPP_VERSION}});
+  return Json::object({{"protocolVersion", protocol},
+                       {"serverName", "Freerouting MCP"},
+                       {"serverVersion", FREEROUTING_CPP_VERSION},
+                       {"serverInfo", serverInfo},
+                       {"capabilities", Json::object({{"tools", Json::object()}})},
+                       {"instructions",
+                        "Freerouting C++ (local). Prefer autoroute_board for one-turn routing. Multi-turn: "
+                        "create_session, enqueue_job, upload_job_input_from_local_file, optional update_job_settings, "
+                        "start_job, poll get_job_details every 2-5 s, download_job_output_to_local_file. "
+                        "get_board_zones lists the zones of the zoned router."}});
+}
+
+Json McpServer::handleToolsList() { return Json::object({{"tools", toolList()}}); }
+
+Json McpServer::handleToolsCall(const Json& params) {
+  const std::string& name = params["name"].asString();
+  const Json arguments = params["arguments"].isObject() ? params["arguments"] : Json::object();
+  bool isError = false;
+  Json structured;
+  try {
+    structured = callTool(name, arguments, isError);
+  } catch (const std::exception& e) {
+    Json result = Json::object({{"content", Json::array({Json::object({{"type", "text"}, {"text", e.what()}})})},
+                                {"isError", true}});
+    return result;
+  }
+  Json result = Json::object({{"content", Json::array({Json::object({{"type", "text"}, {"text", structured.dump()}})})}});
+  if (isError) {
+    result.set("isError", true);
+    // a REST envelope keeps its schema even on errors; custom tools drop structuredContent
+    if (structured.find("status") != nullptr) result.set("structuredContent", structured);
+  } else {
+    result.set("structuredContent", structured);
+  }
+  return result;
+}
+
+std::shared_ptr<McpJob> McpServer::findJob(const std::string& id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = jobs_.find(id);
+  return it == jobs_.end() ? nullptr : it->second;
+}
+
+void McpServer::startJob(const std::shared_ptr<McpJob>& job) {
+  {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job->state = "RUNNING";
+    job->startedAt = Clock::now();
+  }
+  job->worker = std::thread([job]() {
+    auto routingJob = std::make_shared<core::RoutingJob>();
+    routingJob->name = job->inputName;
+    routingJob->shortName = std::filesystem::path(job->inputName).stem().string();
+    if (job->timeoutSeconds && *job->timeoutSeconds > 0) {
+      routingJob->timeoutAt = std::chrono::steady_clock::now() + std::chrono::seconds(*job->timeoutSeconds);
+    }
+    {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->routingJob = routingJob;
+    }
+    std::string finalState = "COMPLETED";
+    std::string error;
+    try {
+      if (!core::prepareDsnJob(*routingJob, job->inputBytes, job->inputName, job->settingsArgs, error)) {
+        throw std::runtime_error("cannot read the design: " + error);
+      }
+      if (job->cancelRequested) routingJob->thread->requestStop();
+      routingJob->state = core::RoutingJobState::RUNNING;
+      std::unique_ptr<autoroute::pipeline::RoutingPipeline> pipeline =
+          autoroute::pipeline::RoutingPipeline::createForHeadless(*routingJob);
+      pipeline->run();
+      routingJob->state = core::RoutingJobState::COMPLETED;
+      std::ostringstream ses;
+      std::string sessionName = routingJob->name;
+      io::specctra::SesWriter::write(*routingJob->board, ses, sessionName);
+      Json stats = statisticsOf(*routingJob->board);
+      Json drc = drcSummaryOf(*routingJob->board);
+      if (job->cancelRequested) finalState = "CANCELLED";
+      else if (routingJob->timeoutAt && std::chrono::steady_clock::now() >= *routingJob->timeoutAt) finalState = "TIMED_OUT";
+      std::lock_guard<std::mutex> lock(job->mutex);
+      job->outputSes = ses.str();
+      job->statistics = stats;
+      job->drcSummary = drc;
+    } catch (const std::exception& e) {
+      finalState = "FAILED";
+      error = e.what();
+      Log::error("MCP job " + job->id + " failed", &e);
+    }
+    std::lock_guard<std::mutex> lock(job->mutex);
+    job->state = finalState;
+    job->error = finalState == "FAILED" ? error : "";
+    job->finishedAt = Clock::now();
+  });
+}
+
+Json McpServer::callTool(const std::string& name, const Json& args, bool& isError) {
+  auto restError = [&](int status, const std::string& message) {
+    isError = true;
+    return restResult(status, errorBody(message));
+  };
+  auto jobOrNull = [&](std::shared_ptr<McpJob>& job) {
+    std::string jobId = argString(args, "jobId");
+    if (jobId.empty()) jobId = argString(args, "job_id");
+    job = findJob(jobId);
+    return job != nullptr;
+  };
+  auto jobJson = [&](McpJob& job) {
+    std::lock_guard<std::mutex> lock(job.mutex);
+    Json out = Json::object({{"id", job.id}, {"sessionId", job.sessionId}, {"name", job.name}, {"state", job.state},
+                             {"createdAt", isoTime(job.createdAt)}});
+    if (!job.inputName.empty()) {
+      out.set("input", Json::object({{"filename", job.inputName}, {"size", static_cast<double>(job.inputBytes.size())}}));
+    }
+    if (job.startedAt) out.set("startedAt", isoTime(*job.startedAt));
+    if (job.finishedAt) out.set("finishedAt", isoTime(*job.finishedAt));
+    if (job.startedAt) {
+      Clock::time_point end = job.finishedAt ? *job.finishedAt : Clock::now();
+      out.set("elapsedSeconds", std::chrono::duration<double>(end - *job.startedAt).count());
+    }
+    if (job.routingJob && job.state == "RUNNING") {
+      out.set("stage", job.routingJob->stage == core::RoutingStage::OPTIMIZATION ? "OPTIMIZATION"
+                       : job.routingJob->stage == core::RoutingStage::ROUTING     ? "ROUTING"
+                                                                                  : "PREPARATION");
+      out.set("currentPass", job.routingJob->getCurrentPass());
+    }
+    if (!job.statistics.isNull()) out.set("statistics", job.statistics);
+    out.set("outputAvailable", !job.outputSes.empty());
+    if (!job.error.empty()) out.set("error", job.error);
+    return out;
+  };
+
+  // ---- custom tools ----
+  if (name == "encode_base64") {
+    if (!arg(args, "text").isString()) throw std::runtime_error("text is required");
+    return Json::object({{"base64", base64Encode(arg(args, "text").asString())}});
+  }
+  if (name == "decode_base64") {
+    if (!arg(args, "base64").isString()) throw std::runtime_error("base64 is required");
+    return Json::object({{"text", base64Decode(arg(args, "base64").asString())}});
+  }
+  if (name == "upload_job_input_from_local_file") {
+    std::shared_ptr<McpJob> job;
+    if (!jobOrNull(job)) throw std::runtime_error("unknown jobId");
+    std::string path = argString(args, "filePath");
+    if (path.empty()) throw std::runtime_error("filePath is required");
+    std::string bytes = readFile(path);
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->state != "QUEUED" && job->state != "READY_TO_START") throw std::runtime_error("the job has already started");
+    job->inputBytes = std::move(bytes);
+    job->inputName = std::filesystem::path(path).filename().string();
+    job->state = "READY_TO_START";
+    return Json::object({{"message", "Uploaded '" + path + "' (" + std::to_string(job->inputBytes.size()) +
+                                         " bytes) as the input of job " + job->id + "."}});
+  }
+  if (name == "download_job_output_to_local_file") {
+    std::shared_ptr<McpJob> job;
+    if (!jobOrNull(job)) throw std::runtime_error("unknown jobId");
+    std::string path = argString(args, "filePath");
+    if (path.empty()) throw std::runtime_error("filePath is required");
+    std::string ses;
+    std::string state;
+    {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      ses = job->outputSes;
+      state = job->state;
+    }
+    if (ses.empty()) throw std::runtime_error("job " + job->id + " has no output yet (state " + state + ")");
+    writeFile(path, ses);
+    return Json::object({{"message", "Saved the routed session (" + std::to_string(ses.size()) + " bytes) to '" + path + "'."}});
+  }
+  if (name == "get_board_zones") {
+    std::string bytes;
+    std::string designName = "design.dsn";
+    std::vector<std::string> settingsArgs;
+    if (std::string jobId = argString(args, "jobId"); !jobId.empty()) {
+      std::shared_ptr<McpJob> job = findJob(jobId);
+      if (job == nullptr) throw std::runtime_error("unknown jobId");
+      std::lock_guard<std::mutex> lock(job->mutex);
+      bytes = job->inputBytes;
+      designName = job->inputName;
+      settingsArgs = job->settingsArgs;
+    } else if (arg(args, "fileContent").isString()) {
+      bytes = arg(args, "fileContent").asString();
+    } else if (std::string path = argString(args, "filePath"); !path.empty()) {
+      bytes = readFile(path);
+      designName = std::filesystem::path(path).filename().string();
+    }
+    if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
+    core::RoutingJob routingJob;
+    routingJob.name = designName;
+    routingJob.shortName = std::filesystem::path(designName).stem().string();
+    std::string error;
+    if (!core::prepareDsnJob(routingJob, bytes, designName, settingsArgs, error)) {
+      throw std::runtime_error("cannot read the design: " + error);
+    }
+    const settings::AutorouterSettings& autorouter = *routingJob.routerSettings->autorouter;
+    double persistence = arg(args, "persistence").isNumber() ? arg(args, "persistence").asNumber()
+                                                             : autorouter.zonedPersistence.value_or(0.2);
+    int minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
+                                                                : autorouter.zonedMinConnections.value_or(16);
+    bool includeNets = arg(args, "includeNets").isBool() && arg(args, "includeNets").asBool();
+    autoroute::zoned::ZoneSearchSummary summary =
+        autoroute::zoned::findZones(*routingJob.board, persistence, minConnections, includeNets);
+    Json zones = Json::array();
+    for (const autoroute::zoned::ZoneSummary& z : summary.zones) {
+      Json zone = Json::object({{"id", z.id},
+                                {"x0Mm", z.x0Mm},
+                                {"y0Mm", z.y0Mm},
+                                {"x1Mm", z.x1Mm},
+                                {"y1Mm", z.y1Mm},
+                                {"widthMm", z.x1Mm - z.x0Mm},
+                                {"heightMm", z.y1Mm - z.y0Mm},
+                                {"centreXMm", z.centreXMm},
+                                {"centreYMm", z.centreYMm},
+                                {"localConnections", z.localConnections},
+                                {"backbones", z.backbones},
+                                {"airlineLengthMm", z.airlineLengthMm},
+                                {"netCount", z.netCount}});
+      if (includeNets) {
+        Json nets = Json::array();
+        for (const std::string& n : z.nets) nets.push(n);
+        zone.set("nets", nets);
+      }
+      zones.push(zone);
+    }
+    return Json::object({{"design", designName},
+                         {"unit", "mm"},
+                         {"persistence", persistence},
+                         {"minConnections", minConnections},
+                         {"openConnections", summary.openConnections},
+                         {"localConnections", summary.localConnections},
+                         {"backboneConnections", summary.backboneConnections},
+                         {"unzonedConnections", summary.unzonedConnections},
+                         {"zones", zones}});
+  }
+
+  // ---- REST style tools ----
+  if (name == "get_system_status") {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int running = 0;
+    for (auto& [id, job] : jobs_) running += job->getState() == "RUNNING" ? 1 : 0;
+    return restResult(200, Json::object({{"status", "OK"},
+                                         {"engine", "freerouting-cpp"},
+                                         {"version", FREEROUTING_CPP_VERSION},
+                                         {"cpuCores", static_cast<int>(std::thread::hardware_concurrency())},
+                                         {"sessionCount", static_cast<int>(sessions_.size())},
+                                         {"jobCount", static_cast<int>(jobs_.size())},
+                                         {"runningJobs", running},
+                                         {"client", clientInfo_.empty() ? "MCP-Client/1.0" : clientInfo_}}));
+  }
+  if (name == "create_session") {
+    auto session = std::make_shared<McpSession>();
+    session->id = newUuid();
+    session->createdAt = Clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    session->host = clientInfo_.empty() ? "MCP-Client/1.0" : clientInfo_;
+    sessions_[session->id] = session;
+    return restResult(200, Json::object({{"id", session->id}, {"sessionId", session->id}, {"host", session->host},
+                                         {"createdAt", isoTime(session->createdAt)}}));
+  }
+  if (name == "list_sessions") {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Json list = Json::array();
+    for (auto& [id, s] : sessions_) {
+      list.push(Json::object({{"id", id}, {"host", s->host}, {"createdAt", isoTime(s->createdAt)},
+                              {"jobCount", static_cast<int>(s->jobIds.size())}}));
+    }
+    return restResult(200, list);
+  }
+  if (name == "get_session_details" || name == "list_jobs") {
+    std::string sessionId = argString(args, "sessionId");
+    std::shared_ptr<McpSession> session;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = sessions_.find(sessionId);
+      if (it != sessions_.end()) session = it->second;
+    }
+    if (session == nullptr) return restError(404, "Session not found: " + sessionId);
+    Json jobs = Json::array();
+    for (const std::string& jobId : session->jobIds) {
+      if (std::shared_ptr<McpJob> job = findJob(jobId)) jobs.push(jobJson(*job));
+    }
+    if (name == "list_jobs") return restResult(200, jobs);
+    return restResult(200, Json::object({{"id", session->id}, {"host", session->host},
+                                         {"createdAt", isoTime(session->createdAt)}, {"jobs", jobs}}));
+  }
+  if (name == "enqueue_job") {
+    std::string sessionId = argString(args, "sessionId");
+    if (sessionId.empty()) sessionId = argString(args, "session_id");
+    std::shared_ptr<McpSession> session;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = sessions_.find(sessionId);
+      if (it != sessions_.end()) session = it->second;
+    }
+    if (session == nullptr) return restError(404, "Session not found: " + sessionId);
+    auto job = std::make_shared<McpJob>();
+    job->id = newUuid();
+    job->sessionId = sessionId;
+    job->name = argString(args, "name");
+    job->createdAt = Clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      jobs_[job->id] = job;
+      session->jobIds.push_back(job->id);
+    }
+    return restResult(200, jobJson(*job));
+  }
+
+  std::shared_ptr<McpJob> job;
+  bool needsJob = name == "upload_job_input_file" || name == "update_job_settings" || name == "get_effective_settings" ||
+                  name == "start_job" || name == "cancel_job" || name == "get_job_details" ||
+                  name == "download_job_output_file" || name == "get_job_drc_summary";
+  if (needsJob && !jobOrNull(job)) return restError(404, "Job not found: " + argString(args, "jobId"));
+
+  if (name == "upload_job_input_file") {
+    const Json& data = arg(args, "data");
+    if (!data.isString()) return restError(400, "body.data (Base64 design) is required");
+    std::string bytes = base64Decode(data.asString());
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->state != "QUEUED" && job->state != "READY_TO_START") return restError(409, "The job has already started.");
+    job->inputBytes = std::move(bytes);
+    std::string filename = argString(args, "filename");
+    job->inputName = filename.empty() ? (job->name.empty() ? "design" : job->name) + ".dsn" : filename;
+    job->state = "READY_TO_START";
+    return restResult(200, Json::object({{"id", job->id}, {"state", job->state},
+                                         {"size", static_cast<double>(job->inputBytes.size())}}));
+  }
+  if (name == "update_job_settings") {
+    const Json* settings = args.find("settings");
+    if (settings == nullptr || !settings->isObject()) {
+      if (const Json* body = args.find("body"); body != nullptr && body->isObject()) {
+        settings = body->find("settings") != nullptr ? body->find("settings") : body;
+      }
+    }
+    if (settings == nullptr || !settings->isObject()) return restError(400, "settings object is required");
+    std::vector<std::string> newArgs;
+    std::optional<int> timeout;
+    std::vector<std::string> ignored;
+    translateSettings(*settings, newArgs, timeout, ignored);
+    try {
+      validateSettings(newArgs);
+    } catch (const std::exception& e) {
+      return restError(400, std::string("Invalid setting: ") + e.what());
+    }
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->state != "QUEUED" && job->state != "READY_TO_START") return restError(409, "The job has already started.");
+    job->settingsArgs.insert(job->settingsArgs.end(), newArgs.begin(), newArgs.end());
+    if (timeout) job->timeoutSeconds = timeout;
+    Json applied = Json::array();
+    for (const std::string& a : job->settingsArgs) applied.push(a.substr(2));
+    Json skipped = Json::array();
+    for (const std::string& k : ignored) skipped.push(k);
+    Json body = Json::object({{"id", job->id}, {"overrides", applied}, {"ignored", skipped}});
+    if (job->timeoutSeconds) body.set("timeoutSeconds", *job->timeoutSeconds);
+    return restResult(200, body);
+  }
+  if (name == "get_effective_settings") {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    Json overrides = Json::array();
+    for (const std::string& a : job->settingsArgs) overrides.push(a.substr(2));
+    Json body = Json::object({{"id", job->id}, {"overrides", overrides},
+                              {"note", "Defaults < DSN file < overrides, as freerouting_cli."}});
+    if (job->timeoutSeconds) body.set("timeoutSeconds", *job->timeoutSeconds);
+    return restResult(200, body);
+  }
+  if (name == "start_job") {
+    std::string state = job->getState();
+    if (state == "QUEUED") return restError(400, "Upload the input of the job first.");
+    if (state != "READY_TO_START") return restError(409, "The job is " + state + ".");
+    startJob(job);
+    return restResult(202, jobJson(*job));
+  }
+  if (name == "cancel_job") {
+    job->cancelRequested = true;
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->routingJob) job->routingJob->thread->requestStop();
+    if (job->state == "QUEUED" || job->state == "READY_TO_START") job->state = "CANCELLED";
+    return restResult(200, Json::object({{"id", job->id}, {"state", job->state}, {"cancelRequested", true}}));
+  }
+  if (name == "get_job_details") return restResult(200, jobJson(*job));
+  if (name == "download_job_output_file") {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->outputSes.empty()) {
+      isError = true;
+      return restResult(job->state == "RUNNING" ? 409 : 404,
+                        errorBody("No output yet; the job is " + job->state + "."));
+    }
+    std::string base = std::filesystem::path(job->inputName.empty() ? "design" : job->inputName).stem().string();
+    return restResult(200, Json::object({{"jobId", job->id},
+                                         {"filename", base + ".ses"},
+                                         {"format", "SES"},
+                                         {"size", static_cast<double>(job->outputSes.size())},
+                                         {"data", base64Encode(job->outputSes)}}));
+  }
+  if (name == "get_job_drc_summary") {
+    std::lock_guard<std::mutex> lock(job->mutex);
+    if (job->drcSummary.isNull()) {
+      isError = true;
+      return restResult(409, errorBody("No DRC summary yet; the job is " + job->state + "."));
+    }
+    return restResult(200, job->drcSummary);
+  }
+  if (name == "autoroute_board") {
+    std::string bytes;
+    std::string designName = "design.dsn";
+    if (arg(args, "fileContent").isString() && !arg(args, "fileContent").asString().empty()) {
+      bytes = arg(args, "fileContent").asString();
+    } else if (std::string path = argString(args, "filePath"); !path.empty()) {
+      try {
+        bytes = readFile(path);
+      } catch (const std::exception& e) {
+        return restError(400, e.what());
+      }
+      designName = std::filesystem::path(path).filename().string();
+    } else {
+      return restError(400, "Neither fileContent nor filePath was provided for the design.");
+    }
+    if (!argString(args, "rulesPath").empty() || arg(args, "rulesContent").isString() ||
+        !argString(args, "sessionPath").empty() || arg(args, "sessionContent").isString()) {
+      return restError(400, "rules and initial session inputs are not supported by freerouting-cpp yet.");
+    }
+    auto session = std::make_shared<McpSession>();
+    session->id = newUuid();
+    session->createdAt = Clock::now();
+    job = std::make_shared<McpJob>();
+    job->id = newUuid();
+    job->sessionId = session->id;
+    job->name = std::filesystem::path(designName).stem().string();
+    job->createdAt = Clock::now();
+    job->inputBytes = std::move(bytes);
+    job->inputName = designName;
+    job->state = "READY_TO_START";
+    std::vector<std::string> ignored;
+    if (const Json& rs = arg(args, "routerSettings"); rs.isObject()) {
+      translateSettings(rs, job->settingsArgs, job->timeoutSeconds, ignored);
+      try {
+        validateSettings(job->settingsArgs);
+      } catch (const std::exception& e) {
+        return restError(400, std::string("Invalid setting: ") + e.what());
+      }
+    }
+    job->timeoutSeconds = arg(args, "timeoutSeconds").isNumber() ? static_cast<int>(arg(args, "timeoutSeconds").asNumber())
+                                                                 : job->timeoutSeconds.value_or(300);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      session->host = clientInfo_.empty() ? "MCP-Client/1.0" : clientInfo_;
+      sessions_[session->id] = session;
+      jobs_[job->id] = job;
+      session->jobIds.push_back(job->id);
+    }
+    auto waitStart = std::chrono::steady_clock::now();
+    startJob(job);
+    job->worker.join();
+    double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
+
+    bool wantSes = true;
+    bool wantDrc = false;
+    if (const Json& formats = arg(args, "outputFormats"); formats.isArray() && !formats.items().empty()) {
+      wantSes = false;
+      for (const Json& f : formats.items()) {
+        if (!f.isString()) continue;
+        std::string upper;
+        for (char c : f.asString()) upper += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (upper == "SES") wantSes = true;
+        else if (upper == "DRC_SUMMARY" || upper == "SUMMARY" || upper == "DRC" || upper == "DRC_JSON") wantDrc = true;
+        else ignored.push_back("outputFormats." + f.asString());
+      }
+    }
+    std::lock_guard<std::mutex> lock(job->mutex);
+    Json body = Json::object({{"jobId", job->id}, {"sessionId", job->sessionId}, {"status", job->state},
+                              {"durationSeconds", seconds}});
+    if (!job->statistics.isNull()) {
+      for (const auto& [k, v] : job->statistics.members()) body.set(k, v);
+    }
+    if (!job->error.empty()) body.set("error", job->error);
+    Json outputs = Json::object();
+    if (wantSes && !job->outputSes.empty()) {
+      std::string outputPath = argString(args, "outputPath");
+      if (!outputPath.empty()) {
+        writeFile(outputPath, job->outputSes);
+        outputs.set("SES", Json::object({{"path", outputPath}, {"size", static_cast<double>(job->outputSes.size())}}));
+      } else {
+        outputs.set("SES", job->outputSes);
+      }
+    }
+    body.set("outputs", outputs);
+    if (wantDrc && !job->drcSummary.isNull()) body.set("drcSummary", job->drcSummary);
+    if (!ignored.empty()) {
+      Json skipped = Json::array();
+      for (const std::string& k : ignored) skipped.push(k);
+      body.set("ignored", skipped);
+    }
+    if (job->state == "FAILED") {
+      isError = true;
+      return restResult(500, body);
+    }
+    return restResult(job->state == "COMPLETED" ? 200 : 202, body);
+  }
+  isError = true;
+  throw std::runtime_error("Unknown tool: " + name);
+}
+
+}  // namespace freerouting::mcp

@@ -5,8 +5,9 @@
 // 1. Zones: every open connection (rats nest airline) adds a normalized Gaussian on the centre of
 //    its circle, with the circle radius as standard deviation; the hills of the sum, separated by
 //    persistence, are the zones (the same analysis as the board study, -study). Each zone gets the
-//    rectangle of its pins plus a margin, clipped to the board; zones whose rectangles overlap are
-//    joined, so the rectangles are disjoint.
+//    rectangle of its pins plus a margin, clipped to the board; overlapping rectangles are cut
+//    apart between their centres (joined only when the centres almost coincide), so the
+//    rectangles are disjoint.
 // 2. Connections: an airline with both pins in a rectangle is local to that zone. An airline with
 //    one pin inside is a backbone: it is cut at the border of the rectangle, where a fixed stub via
 //    is placed in the direction of the other pin, at a free spot inside the board.
@@ -19,13 +20,43 @@
 //    stub via whose traces all arrive on one layer is removed, the traces meet at its centre.
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace freerouting::core {
 class RoutingJob;
 }
 
+namespace freerouting::board::facade {
+class RoutingBoard;
+}
+
 namespace freerouting::autoroute::zoned {
+
+/// A zone of findZones. Coordinates in mm, in the board coordinate system (Specctra orientation).
+struct ZoneSummary {
+  int id = 0;  // 1-based, in rectangle order (the zone N of the zoned routing log)
+  double x0Mm = 0, y0Mm = 0, x1Mm = 0, y1Mm = 0;  // rectangle
+  double centreXMm = 0, centreYMm = 0;            // mean midpoint of the local connections
+  int localConnections = 0;                       // both pins inside: routed in the zone
+  int backbones = 0;                              // one pin inside: cut at a stub via on the border
+  double airlineLengthMm = 0;                     // total airline length of the local connections
+  int netCount = 0;
+  std::vector<std::string> nets;                  // only with includeNets
+};
+
+struct ZoneSearchSummary {
+  int openConnections = 0;      // open connections of the routed, non plane nets
+  int localConnections = 0;     // local to a zone
+  int backboneConnections = 0;  // leaving a zone (not local to any)
+  int unzonedConnections = 0;   // in no zone
+  std::vector<ZoneSummary> zones;
+};
+
+/// Steps 1 and 2 of the zoned routing on the board as it is (no routing): the zones the zoned
+/// router would route, with router.autorouter.zoned_persistence and zoned_min_connections.
+ZoneSearchSummary findZones(board::facade::RoutingBoard& board, double persistence = 0.2, int minConnections = 16,
+                            bool includeNets = false);
 
 class ZonedRouter {
  public:
