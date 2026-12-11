@@ -500,8 +500,10 @@ IntPointPtr FoundConnectionLocator::padEndWithClearStub(Pin& pin, const TileShap
       }
     }
     if (corners.size() < 2) {
-      planar::IntBox box(end.x - halfWidth, end.y - halfWidth, end.x + halfWidth, end.y + halfWidth);
-      return !endBlockedByUnshovableCopper(*pin.board, box, layer, ctrl.netNumber, ctrl.traceClearanceClassIndex);
+      // Shared, not on the stack: the search tree may call shared_from_this on the shape.
+      auto box = std::make_shared<const planar::IntBox>(end.x - halfWidth, end.y - halfWidth, end.x + halfWidth,
+                                                        end.y + halfWidth);
+      return !endBlockedByUnshovableCopper(*pin.board, *box, layer, ctrl.netNumber, ctrl.traceClearanceClassIndex);
     }
     planar::Polyline stub(corners);
     for (int i = 0; i < stub.cornerCount() - 1; i++) {

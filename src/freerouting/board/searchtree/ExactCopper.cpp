@@ -4,11 +4,13 @@
 
 #include "freerouting/geometry/planar/Circle.hpp"
 #include "freerouting/geometry/planar/IntPoint.hpp"
+#include "freerouting/geometry/planar/Line.hpp"
 #include "freerouting/geometry/planar/TileShape.hpp"
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 namespace freerouting::board::searchtree {
 
@@ -32,7 +34,18 @@ ExactCopperPtr ExactCopper::of(const geometry::planar::Shape* shape, double grow
   }
   if (auto tile = fastCast<const geometry::planar::TileShape>(shape)) {
     if (!tile->isEmpty() && tile->isBounded() && tile->borderLineCount() > 0) {
-      return std::make_shared<const ExactCopper>(tile->selfTile(), FloatPoint(0, 0), grow);
+      // A query shape may live on the stack (no shared owner): copy it from its border lines
+      // instead of calling shared_from_this, which would throw bad_weak_ptr.
+      geometry::planar::TileShapePtr owned;
+      if (tile->weak_from_this().expired()) {
+        std::vector<geometry::planar::LinePtr> lines;
+        lines.reserve(static_cast<size_t>(tile->borderLineCount()));
+        for (int i = 0; i < tile->borderLineCount(); i++) lines.push_back(tile->borderLine(i));
+        owned = geometry::planar::TileShape::getInstance(lines);
+      } else {
+        owned = tile->selfTile();
+      }
+      return std::make_shared<const ExactCopper>(owned, FloatPoint(0, 0), grow);
     }
   }
   return nullptr;
