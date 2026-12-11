@@ -7,11 +7,21 @@
 // code can be ported unchanged; it is a no-op unless tracing is enabled.
 
 #include <exception>
+#include <functional>
 #include <string>
 
 namespace freerouting::logger {
 
 enum class LogLevel { Trace = 0, Debug = 1, Info = 2, Warn = 3, Error = 4, Off = 5 };
+
+/// C++ only: a log line handed to the sinks (the Java LogEntries list of the GUI / API).
+struct LogRecord {
+  std::string timestamp;  // "yyyy-MM-dd HH:mm:ss.SSS", local time
+  LogLevel level;
+  std::string message;
+  std::string context;  // FRLogger::setThreadContext of the logging thread, may be empty
+};
+using LogSink = std::function<void(const LogRecord&)>;
 
 class FRLogger {
  public:
@@ -33,6 +43,15 @@ class FRLogger {
                     const std::string& message, const std::string& impactedItems);
 
   static void disableLogging();
+
+  /// C++ only. Sinks get the records at or above minLevel, whatever the console level. A sink
+  /// must not log itself. Returns an id for removeSink.
+  static int addSink(LogSink sink, LogLevel minLevel = LogLevel::Info);
+  static void removeSink(int id);
+  /// C++ only. Tag of the records of the calling thread (e.g. a job id); empty clears it.
+  static void setThreadContext(const std::string& context);
+
+  static const char* levelName(LogLevel level);
 
   /// Java defaultFloatFormat.format(value): DecimalFormat("0.00", Locale.US).
   static std::string formatFloat(double value);

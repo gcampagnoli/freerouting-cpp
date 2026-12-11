@@ -61,6 +61,13 @@ int main(int argc, char** argv) {
   int status = 0;
   {
     freerouting::mcp::McpServer server;
+    std::string commandLine;
+    for (int i = 0; i < argc; i++) commandLine += (i > 0 ? " " : "") + std::string(argv[i]);
+#ifdef FREEROUTING_MIMALLOC
+    server.setRuntimeInfo(commandLine, freerouting::allocatorName());
+#else
+    server.setRuntimeInfo(commandLine, "system");
+#endif
     try {
       server.run(std::cin, protocolOut);
     } catch (const std::exception& e) {

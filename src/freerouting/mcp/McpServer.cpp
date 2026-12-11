@@ -6,13 +6,16 @@
 #include "freerouting/core/HeadlessSession.hpp"
 #include "freerouting/core/RoutingJob.hpp"
 #include "freerouting/core/scoring/BoardStatistics.hpp"
+#include "freerouting/drc/DrcReport.hpp"
 #include "freerouting/io/specctra/SesWriter.hpp"
 #include "freerouting/logger/FRLogger.hpp"
 #include "freerouting/settings/RouterSettings.hpp"
 #include "freerouting/settings/SettingsMerger.hpp"
 
 #include <atomic>
+#include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -24,6 +27,15 @@
 #include <sstream>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #ifndef FREEROUTING_CPP_VERSION
 #define FREEROUTING_CPP_VERSION "0.1.0"
@@ -241,6 +253,111 @@ Json restResult(int status, Json body) {
 
 Json errorBody(const std::string& message) { return Json::object({{"error", message}}); }
 
+/// Installed memory in MB, 0 when unknown.
+long long totalRamMb() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof status;
+  if (GlobalMemoryStatusEx(&status)) return static_cast<long long>(status.ullTotalPhys / (1024 * 1024));
+  return 0;
+#else
+  long pages = sysconf(_SC_PHYS_PAGES);
+  long pageSize = sysconf(_SC_PAGE_SIZE);
+  return pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / (1024 * 1024) : 0;
+#endif
+}
+
+std::string architecture() {
+#if defined(__x86_64__) || defined(_M_X64)
+  return "amd64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+  return "x86";
+#else
+  return "unknown";
+#endif
+}
+
+std::string operatingSystem() {
+#if defined(_WIN32)
+  return "Windows";
+#elif defined(__APPLE__)
+  return "macOS";
+#elif defined(__linux__)
+  return "Linux";
+#else
+  return "unknown";
+#endif
+}
+
+std::string compilerName() {
+#if defined(__clang__)
+  return "Clang " + std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__);
+#elif defined(__GNUC__)
+  return "GCC " + std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__);
+#elif defined(_MSC_VER)
+  return "MSVC " + std::to_string(_MSC_VER);
+#else
+  return "unknown";
+#endif
+}
+
+int levelFromName(const std::string& name, int fallback) {
+  std::string upper;
+  for (char c : name) upper += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  if (upper == "TRACE") return 0;
+  if (upper == "DEBUG") return 1;
+  if (upper == "INFO") return 2;
+  if (upper == "WARN" || upper == "WARNING") return 3;
+  if (upper == "ERROR") return 4;
+  return fallback;
+}
+
+Json drcViolationJson(const drc::DrcReportViolation& v) {
+  Json items = Json::array();
+  for (const drc::DrcReportItem& item : v.items) {
+    items.push(Json::object({{"description", item.description},
+                             {"pos", Json::object({{"x", item.x}, {"y", item.y}})},
+                             {"uuid", item.uuid}}));
+  }
+  return Json::object({{"description", v.description}, {"items", items}, {"severity", v.severity}, {"type", v.type}});
+}
+
+/// Java KiCadDrcReport (Gson field order), or its toCompactJsonObject.
+Json drcReportJson(const drc::DrcReport& report, bool compact) {
+  if (compact) {
+    auto sample = [](const std::vector<drc::DrcReportViolation>& list) {
+      Json out = Json::array();
+      for (size_t i = 0; i < list.size() && i < 10; i++) {
+        out.push(Json::object({{"type", list[i].type}, {"severity", list[i].severity},
+                               {"description", list[i].description}}));
+      }
+      return out;
+    };
+    return Json::object({{"source", report.source},
+                         {"date", report.date},
+                         {"coordinateUnits", report.coordinateUnits},
+                         {"total_violations", static_cast<int>(report.violations.size())},
+                         {"total_unconnected", static_cast<int>(report.unconnectedItems.size())},
+                         {"violations_sample", sample(report.violations)},
+                         {"unconnected_sample", sample(report.unconnectedItems)}});
+  }
+  Json violations = Json::array();
+  for (const drc::DrcReportViolation& v : report.violations) violations.push(drcViolationJson(v));
+  Json unconnected = Json::array();
+  for (const drc::DrcReportViolation& v : report.unconnectedItems) unconnected.push(drcViolationJson(v));
+  return Json::object({{"$schema", "https://schemas.kicad.org/drc.v1.json"},
+                       {"coordinateUnits", report.coordinateUnits},
+                       {"date", report.date},
+                       {"kicadVersion", "N/A"},
+                       {"freeroutingVersion", report.freeroutingVersion},
+                       {"source", report.source},
+                       {"unconnectedItems", unconnected},
+                       {"violations", violations},
+                       {"schematicParity", Json::array()}});
+}
+
 
 // ---- tool schemas ----
 
@@ -318,6 +435,32 @@ Json toolList() {
                   schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
   tools.push(tool("download_job_output_file", "The routed Specctra session (SES) of a finished job, Base64 in body.data.",
                   schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("get_system_environment",
+                  "Runtime environment of the routing engine (version, OS, architecture, compiler, CPU cores, RAM).",
+                  schema({}), rest));
+  Json logsInput = schema({{"jobId", jobIdProp()},
+                           {"level", prop("string", "C++ only: lowest level returned, TRACE..ERROR (default INFO).")},
+                           {"limit", prop("integer", "C++ only: return only the last n entries.")}},
+                          {"jobId"});
+  tools.push(tool("get_job_logs",
+                  "Log entries of a job ({timestamp, type, message, topic}). Lines of worker threads are "
+                  "given to every job running at that time.",
+                  logsInput, rest));
+  tools.push(tool("get_session_logs", "Log entries of all the jobs of a session, in time order.",
+                  schema({{"sessionId", prop("string", "Session id.")},
+                          {"level", prop("string", "C++ only: lowest level returned (default INFO).")},
+                          {"limit", prop("integer", "C++ only: return only the last n entries.")}},
+                         {"sessionId"}),
+                  rest));
+  tools.push(tool("get_job_drc_report",
+                  "DRC report of a job in KiCad JSON (https://schemas.kicad.org/drc.v1.json): clearance "
+                  "violations, unconnected items, dangling tracks and vias, coordinates in mm. On the routed "
+                  "board when the job has finished, else on the input design. compact=true returns totals and "
+                  "the first 10 entries of each list.",
+                  schema({{"jobId", jobIdProp()},
+                          {"compact", prop("boolean", "Token saving summary instead of the full report.")}},
+                         {"jobId"}),
+                  rest));
   tools.push(tool("get_job_drc_summary", "Clearance violations and unrouted connections of a finished job.",
                   schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
   tools.push(tool("autoroute_board",
@@ -391,9 +534,55 @@ Json toolList() {
 
 }  // namespace
 
-McpServer::McpServer() = default;
+McpServer::McpServer() {
+  logSinkId_ = Log::addSink(
+      [this](const logger::LogRecord& r) { onLog(r.timestamp, static_cast<int>(r.level), r.message, r.context); },
+      logger::LogLevel::Debug);
+}
 
-McpServer::~McpServer() { shutdown(true); }
+McpServer::~McpServer() {
+  shutdown(true);
+  Log::removeSink(logSinkId_);
+}
+
+void McpServer::setRuntimeInfo(std::string commandLine, std::string allocator) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  commandLine_ = std::move(commandLine);
+  allocator_ = std::move(allocator);
+}
+
+void McpServer::onLog(const std::string& timestamp, int level, const std::string& message, const std::string& context) {
+  constexpr size_t kMaxLinesPerJob = 50000;
+  std::lock_guard<std::mutex> lock(logMutex_);
+  auto add = [&](const std::string& jobId) {
+    std::vector<LogLine>& lines = jobLogs_[jobId];
+    if (lines.size() >= kMaxLinesPerJob) lines.erase(lines.begin(), lines.begin() + kMaxLinesPerJob / 10);
+    lines.push_back({timestamp, level, message, jobId});
+  };
+  if (!context.empty()) {
+    if (jobLogs_.count(context) != 0) add(context);
+    return;
+  }
+  // A line of a worker thread without context: every running job gets it.
+  for (const std::string& jobId : runningJobIds_) add(jobId);
+}
+
+std::vector<McpServer::LogLine> McpServer::logsOf(const std::vector<std::string>& jobIds, int minLevel, size_t limit) {
+  std::vector<LogLine> out;
+  {
+    std::lock_guard<std::mutex> lock(logMutex_);
+    for (const std::string& jobId : jobIds) {
+      auto it = jobLogs_.find(jobId);
+      if (it == jobLogs_.end()) continue;
+      for (const LogLine& line : it->second) {
+        if (line.level >= minLevel) out.push_back(line);
+      }
+    }
+  }
+  std::stable_sort(out.begin(), out.end(), [](const LogLine& a, const LogLine& b) { return a.timestamp < b.timestamp; });
+  if (limit > 0 && out.size() > limit) out.erase(out.begin(), out.end() - static_cast<long>(limit));
+  return out;
+}
 
 void McpServer::shutdown(bool cancel) {
   std::vector<std::shared_ptr<McpJob>> jobs;
@@ -543,7 +732,14 @@ void McpServer::startJob(const std::shared_ptr<McpJob>& job) {
     job->state = "RUNNING";
     job->startedAt = Clock::now();
   }
-  job->worker = std::thread([job]() {
+  {
+    std::lock_guard<std::mutex> lock(logMutex_);
+    jobLogs_[job->id];
+    runningJobIds_.push_back(job->id);
+  }
+  job->worker = std::thread([this, job]() {
+    Log::setThreadContext(job->id);
+    Log::info("Job " + job->id + " started: '" + job->inputName + "'.");
     auto routingJob = std::make_shared<core::RoutingJob>();
     routingJob->name = job->inputName;
     routingJob->shortName = std::filesystem::path(job->inputName).stem().string();
@@ -582,6 +778,12 @@ void McpServer::startJob(const std::shared_ptr<McpJob>& job) {
       error = e.what();
       Log::error("MCP job " + job->id + " failed", &e);
     }
+    Log::info("Job " + job->id + " finished: " + finalState + ".");
+    {
+      std::lock_guard<std::mutex> lock(logMutex_);
+      runningJobIds_.erase(std::remove(runningJobIds_.begin(), runningJobIds_.end(), job->id), runningJobIds_.end());
+    }
+    Log::setThreadContext("");
     std::lock_guard<std::mutex> lock(job->mutex);
     job->state = finalState;
     job->error = finalState == "FAILED" ? error : "";
@@ -731,6 +933,46 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
   }
 
   // ---- REST style tools ----
+  if (name == "get_system_environment") {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const char* lang = std::getenv("LANG");
+    return restResult(200, Json::object({{"freerouting_version", std::string("freerouting-cpp ") + FREEROUTING_CPP_VERSION},
+                                         {"app_started_at", isoTime(startedAt_)},
+                                         {"command_line_arguments", commandLine_},
+                                         {"operating_system", operatingSystem()},
+                                         {"architecture", architecture()},
+                                         {"compiler", compilerName()},
+                                         {"memory_allocator", allocator_.empty() ? "system" : allocator_},
+                                         {"system_language", lang != nullptr ? lang : ""},
+                                         {"cpu_cores", static_cast<int>(std::thread::hardware_concurrency())},
+                                         {"ram", static_cast<double>(totalRamMb())},
+                                         {"host", clientInfo_.empty() ? "MCP-Client/1.0" : clientInfo_},
+                                         {"pipeline_type", "headless"},
+                                         {"actor_type", "mcp"}}));
+  }
+  auto logsJson = [&](const std::vector<std::string>& jobIds) {
+    int minLevel = levelFromName(argString(args, "level"), 2);
+    size_t limit = arg(args, "limit").isNumber() ? static_cast<size_t>(std::max(0.0, arg(args, "limit").asNumber())) : 0;
+    Json list = Json::array();
+    for (const LogLine& line : logsOf(jobIds, minLevel, limit)) {
+      list.push(Json::object({{"timestamp", line.timestamp},
+                              {"type", Log::levelName(static_cast<logger::LogLevel>(line.level))},
+                              {"message", line.message},
+                              {"topic", line.jobId}}));
+    }
+    return list;
+  };
+  if (name == "get_session_logs") {
+    std::string sessionId = argString(args, "sessionId");
+    std::vector<std::string> jobIds;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = sessions_.find(sessionId);
+      if (it == sessions_.end()) return restError(404, "Session not found: " + sessionId);
+      jobIds = it->second->jobIds;
+    }
+    return restResult(200, logsJson(jobIds));
+  }
   if (name == "get_system_status") {
     std::lock_guard<std::mutex> lock(mutex_);
     int running = 0;
@@ -804,7 +1046,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
   }
 
   std::shared_ptr<McpJob> job;
-  bool needsJob = name == "upload_job_input_file" || name == "update_job_settings" || name == "get_effective_settings" ||
+  bool needsJob = name == "get_job_logs" || name == "get_job_drc_report" || name == "upload_job_input_file" || name == "update_job_settings" || name == "get_effective_settings" ||
                   name == "start_job" || name == "cancel_job" || name == "get_job_details" ||
                   name == "download_job_output_file" || name == "get_job_drc_summary";
   if (needsJob && !jobOrNull(job)) return restError(404, "Job not found: " + argString(args, "jobId"));
@@ -888,6 +1130,38 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                          {"format", "SES"},
                                          {"size", static_cast<double>(job->outputSes.size())},
                                          {"data", base64Encode(job->outputSes)}}));
+  }
+  if (name == "get_job_logs") return restResult(200, logsJson({job->id}));
+  if (name == "get_job_drc_report") {
+    bool compact = arg(args, "compact").isBool() && arg(args, "compact").asBool();
+    std::shared_ptr<core::RoutingJob> routed;
+    std::string state;
+    std::string inputBytes;
+    std::string inputName;
+    std::vector<std::string> settingsArgs;
+    {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      state = job->state;
+      routed = job->routingJob;
+      inputBytes = job->inputBytes;
+      inputName = job->inputName;
+      settingsArgs = job->settingsArgs;
+    }
+    if (state == "RUNNING") return restError(409, "The job is running; ask for the DRC report when it has finished.");
+    std::shared_ptr<core::RoutingJob> board = routed != nullptr && routed->board != nullptr ? routed : nullptr;
+    if (board == nullptr) {
+      if (inputBytes.empty()) return restError(400, "Failed to load board for DRC check: the job has no input.");
+      board = std::make_shared<core::RoutingJob>();
+      board->name = inputName;
+      board->shortName = std::filesystem::path(inputName).stem().string();
+      std::string error;
+      if (!core::prepareDsnJob(*board, inputBytes, inputName, settingsArgs, error)) {
+        return restError(500, "Failed to load board: " + error);
+      }
+    }
+    drc::DrcReport report = drc::generateDrcReport(*board->board, inputName.empty() ? "unknown" : inputName, "mm",
+                                                   std::string("freerouting-cpp ") + FREEROUTING_CPP_VERSION);
+    return restResult(200, drcReportJson(report, compact));
   }
   if (name == "get_job_drc_summary") {
     std::lock_guard<std::mutex> lock(job->mutex);

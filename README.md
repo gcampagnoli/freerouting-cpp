@@ -155,7 +155,9 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 | `start_job`, `cancel_job`, `get_job_details` | Routing runs in the background; poll every 2-5 s. |
 | `download_job_output_to_local_file`, `download_job_output_file` | Routed SES: to a local path, or Base64. |
 | `get_job_drc_summary` | Clearance violations and unrouted connections. |
-| `get_system_status`, `encode_base64`, `decode_base64` | Utilities. |
+| `get_job_drc_report` | KiCad DRC JSON (clearance violations, unconnected items, dangling tracks and vias, in mm); `compact` for totals and samples. |
+| `get_job_logs`, `get_session_logs` | Log entries; C++ only: `level` (lowest level, default INFO) and `limit` (last n). |
+| `get_system_status`, `get_system_environment`, `encode_base64`, `decode_base64` | Utilities. |
 | `get_board_zones` | C++ only: the zones of the zoned router, without routing. |
 
 `get_board_zones` takes `filePath`, `fileContent` or `jobId`, and optionally `persistence`,
@@ -169,8 +171,12 @@ routing log, each with:
 - the airline length;
 - the number of nets, and with `includeNets` their names.
 
-Not ported: the HTTP, SSE and WebSocket transports, authentication, analytics, KiCad JSON and
-`.rules` inputs, and log streaming.
+Logs: the lines of a job's own thread go to that job; lines of worker threads (zoned routing,
+optimizer) go to every job running at that time.
+
+Not ported: the HTTP, SSE and WebSocket transports, authentication, analytics, KiCad JSON inputs
+and outputs (`upload_job_input_json`, `download_job_output_json`), `.rules` inputs, log streaming
+and the zone island check of the DRC report.
 
 ## Tests
 

@@ -1,12 +1,15 @@
 #include "freerouting/logger/FRLogger.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <iostream>
+#include <atomic>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace freerouting::logger {
 
@@ -33,14 +36,43 @@ std::string timestamp() {
   return buffer;
 }
 
+struct SinkEntry {
+  int id;
+  LogLevel minLevel;
+  LogSink sink;
+};
+std::mutex g_sinkMutex;
+std::vector<SinkEntry> g_sinks;
+int g_nextSinkId = 1;
+std::atomic<int> g_sinkMinLevel{static_cast<int>(LogLevel::Off)};  // lowest minLevel of the sinks
+thread_local std::string t_context;
+
+void updateSinkMinLevel() {
+  int lowest = static_cast<int>(LogLevel::Off);
+  for (const SinkEntry& e : g_sinks) lowest = std::min(lowest, static_cast<int>(e.minLevel));
+  g_sinkMinLevel = lowest;
+}
+
 /// Same layout as the Java log4j2 console appender: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-6level %msg%n".
 void write(LogLevel lvl, const char* tag, const std::string& msg) {
-  if (!g_enabled || lvl < g_level) return;
+  if (!g_enabled) return;
+  bool toConsole = lvl >= g_level;
+  bool toSinks = static_cast<int>(lvl) >= g_sinkMinLevel.load(std::memory_order_relaxed);
+  if (!toConsole && !toSinks) return;
   std::string stamp = timestamp();
-  char level[8];
-  std::snprintf(level, sizeof(level), "%-6s", tag);
-  std::lock_guard<std::mutex> lock(g_mutex);
-  std::cerr << stamp << ' ' << level << ' ' << msg << '\n';
+  if (toConsole) {
+    char level[8];
+    std::snprintf(level, sizeof(level), "%-6s", tag);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::cerr << stamp << ' ' << level << ' ' << msg << '\n';
+  }
+  if (toSinks) {
+    LogRecord record{stamp, lvl, msg, t_context};
+    std::lock_guard<std::mutex> lock(g_sinkMutex);
+    for (const SinkEntry& e : g_sinks) {
+      if (lvl >= e.minLevel) e.sink(record);
+    }
+  }
 }
 }  // namespace
 
@@ -76,6 +108,34 @@ bool FRLogger::trace(const std::string& method, const std::string& operation,
 }
 
 void FRLogger::disableLogging() { g_enabled = false; }
+
+int FRLogger::addSink(LogSink sink, LogLevel minLevel) {
+  std::lock_guard<std::mutex> lock(g_sinkMutex);
+  int id = g_nextSinkId++;
+  g_sinks.push_back({id, minLevel, std::move(sink)});
+  updateSinkMinLevel();
+  return id;
+}
+
+void FRLogger::removeSink(int id) {
+  std::lock_guard<std::mutex> lock(g_sinkMutex);
+  g_sinks.erase(std::remove_if(g_sinks.begin(), g_sinks.end(), [id](const SinkEntry& e) { return e.id == id; }),
+                g_sinks.end());
+  updateSinkMinLevel();
+}
+
+void FRLogger::setThreadContext(const std::string& context) { t_context = context; }
+
+const char* FRLogger::levelName(LogLevel level) {
+  switch (level) {
+    case LogLevel::Trace: return "TRACE";
+    case LogLevel::Debug: return "DEBUG";
+    case LogLevel::Info: return "INFO";
+    case LogLevel::Warn: return "WARN";
+    case LogLevel::Error: return "ERROR";
+    default: return "OFF";
+  }
+}
 
 namespace {
 std::mutex perfMutex;
