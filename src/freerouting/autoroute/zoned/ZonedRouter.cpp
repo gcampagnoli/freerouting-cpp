@@ -557,6 +557,12 @@ void ZonedRouter::routeZones() {
       }
     }
     for (Item* item : outside) {
+      // User fixed copper outside goes too (only from this copy): kept, it lay under the keepout
+      // and counted as hundreds of violations in every zone.
+      if (item->isDeletionForbidden() && item->getComponentId() <= 0 &&
+          dynamic_cast<board::model::items::Pin*>(item) == nullptr) {
+        item->setFixedState(FixedState::UNFIXED);
+      }
       // Pins cannot be deleted: without nets they have no open connections. The pins of a plane
       // net keep it: the plane connects them, and a netless pin in its plane is a violation.
       if (item->isDeletionForbidden()) {
