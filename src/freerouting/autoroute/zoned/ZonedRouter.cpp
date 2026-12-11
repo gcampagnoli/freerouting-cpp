@@ -1,0 +1,689 @@
+#include "freerouting/autoroute/zoned/ZonedRouter.hpp"
+
+#include "freerouting/autoroute/pipeline/BatchAutorouter.hpp"
+#include "freerouting/board/facade/RoutingBoard.hpp"
+#include "freerouting/board/model/items/Item.hpp"
+#include "freerouting/board/model/items/Pin.hpp"
+#include "freerouting/board/model/items/Trace.hpp"
+#include "freerouting/board/model/items/Via.hpp"
+#include "freerouting/board/model/structure/FixedState.hpp"
+#include "freerouting/board/model/structure/Unit.hpp"
+#include "freerouting/board/model/trace/PolylineTrace.hpp"
+#include "freerouting/board/state/Communication.hpp"
+#include "freerouting/core/RoutingJob.hpp"
+#include "freerouting/core/StoppableThread.hpp"
+#include "freerouting/core/library/BoardLibrary.hpp"
+#include "freerouting/core/library/Padstack.hpp"
+#include "freerouting/drc/NetIncompletes.hpp"
+#include "freerouting/drc/ClearanceViolation.hpp"
+#include "freerouting/drc/DesignRulesChecker.hpp"
+#include "freerouting/drc/NetRoutingLedger.hpp"
+#include "freerouting/logger/FRLogger.hpp"
+#include "freerouting/geometry/planar/IntBox.hpp"
+#include "freerouting/geometry/planar/IntPoint.hpp"
+#include "freerouting/rules/BoardRules.hpp"
+#include "freerouting/rules/HoleSpacing.hpp"
+#include "freerouting/rules/Net.hpp"
+#include "freerouting/rules/NetClass.hpp"
+#include "freerouting/rules/ViaInfo.hpp"
+#include "freerouting/settings/RouterSettings.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <numbers>
+#include <set>
+#include <string>
+#include <thread>
+
+namespace freerouting::autoroute::zoned {
+
+namespace {
+
+using board::facade::RoutingBoard;
+using board::model::items::Item;
+using board::model::items::Trace;
+using board::model::items::Via;
+using board::model::structure::FixedState;
+using geometry::planar::FloatPoint;
+
+struct Box {
+  double x0, y0, x1, y1;
+  bool contains(const FloatPoint& p) const { return p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1; }
+  bool overlaps(const Box& o) const { return x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1; }
+};
+
+struct Connection {
+  int net;
+  int fromId;
+  int toId;
+  FloatPoint a;
+  FloatPoint b;
+  double length;
+};
+
+struct Stub {
+  int connection;
+  bool insideIsFrom;  // the pin in the zone is the from end of the airline
+};
+
+struct Zone {
+  Box box;
+  std::vector<int> locals;
+  std::vector<Stub> stubs;
+  double work = 0;
+};
+
+struct ZoneTask {
+  int id = 0;
+  Zone zone;
+  std::shared_ptr<RoutingBoard> board;
+  std::shared_ptr<settings::RouterSettings> settings;
+  int firstNewNet = 0;
+  std::map<int, int> originalNet;  // zone net -> net of the job board
+  int maxIdBefore = 0;
+  std::set<int> stubIds;
+  int stubsPlaced = 0;
+  int stubsMissing = 0;
+  double seconds = 0;
+  int unroutedBefore = 0;
+  int unroutedAfter = 0;
+  bool ok = false;
+  std::string error;
+};
+
+std::string fmt(double value, int decimals) {
+  char buffer[64];
+  std::snprintf(buffer, sizeof buffer, "%.*f", decimals, value);
+  return buffer;
+}
+
+/// The open connections (airlines) of the routed, non plane nets.
+std::vector<Connection> collectConnections(RoutingBoard& board) {
+  std::vector<Connection> connections;
+  rules::Nets& nets = board.rules->nets;
+  for (int netNo = 1; netNo <= nets.maxNetNumber(); netNo++) {
+    rules::Net* net = nets.get(netNo);
+    if (net == nullptr || net->isIgnoredByAutorouter() || net->containsPlane()) continue;
+    std::vector<Item*> items = board.getConnectableItems(netNo);
+    if (items.size() < 2) continue;
+    drc::NetIncompletes incompletes(netNo, items, board);
+    for (const drc::AirLine& line : incompletes.getIncompletes()) {
+      connections.push_back(Connection{netNo, line.fromItem->getId(), line.toItem->getId(), line.fromCorner,
+                                       line.toCorner, line.fromCorner.distance(line.toCorner)});
+    }
+  }
+  return connections;
+}
+
+/// Density zones (as in the board study): for every connection the zone of each end, -1 outside.
+/// Each connection adds a normalized Gaussian on its circle centre with the circle radius as
+/// standard deviation (at least sigma); the hills are separated by persistence (ToMATo).
+std::vector<std::pair<int, int>> densityZones(const std::vector<Connection>& connections, double sigma,
+                                              double persistence) {
+  Box area{INFINITY, INFINITY, -INFINITY, -INFINITY};
+  for (const Connection& c : connections) {
+    area.x0 = std::min({area.x0, c.a.x, c.b.x});
+    area.y0 = std::min({area.y0, c.a.y, c.b.y});
+    area.x1 = std::max({area.x1, c.a.x, c.b.x});
+    area.y1 = std::max({area.y1, c.a.y, c.b.y});
+  }
+  double margin = 6 * sigma;
+  area = Box{area.x0 - margin, area.y0 - margin, area.x1 + margin, area.y1 + margin};
+  const double cell = std::max({sigma, (area.x1 - area.x0) / 512, (area.y1 - area.y0) / 512});
+  const int nx = static_cast<int>((area.x1 - area.x0) / cell) + 1;
+  const int ny = static_cast<int>((area.y1 - area.y0) / cell) + 1;
+  std::vector<double> density(static_cast<size_t>(nx) * static_cast<size_t>(ny), 0.0);
+  std::vector<double> gx;
+  std::vector<double> gy;
+  for (const Connection& c : connections) {
+    FloatPoint centre((c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2);
+    double s = std::max(c.length / 2, sigma);
+    double amplitude = 1.0 / (2 * std::numbers::pi * s * s);
+    int x0 = std::max(0, static_cast<int>((centre.x - 3 * s - area.x0) / cell));
+    int x1 = std::min(nx - 1, static_cast<int>((centre.x + 3 * s - area.x0) / cell));
+    int y0 = std::max(0, static_cast<int>((centre.y - 3 * s - area.y0) / cell));
+    int y1 = std::min(ny - 1, static_cast<int>((centre.y + 3 * s - area.y0) / cell));
+    if (x0 > x1 || y0 > y1) continue;
+    gx.assign(static_cast<size_t>(x1 - x0 + 1), 0.0);
+    gy.assign(static_cast<size_t>(y1 - y0 + 1), 0.0);
+    for (int x = x0; x <= x1; x++) {
+      double dx = area.x0 + (x + 0.5) * cell - centre.x;
+      gx[static_cast<size_t>(x - x0)] = std::exp(-dx * dx / (2 * s * s));
+    }
+    for (int y = y0; y <= y1; y++) {
+      double dy = area.y0 + (y + 0.5) * cell - centre.y;
+      gy[static_cast<size_t>(y - y0)] = amplitude * std::exp(-dy * dy / (2 * s * s));
+    }
+    for (int y = y0; y <= y1; y++) {
+      double fy = gy[static_cast<size_t>(y - y0)];
+      double* row = &density[static_cast<size_t>(y) * static_cast<size_t>(nx)];
+      for (int x = x0; x <= x1; x++) row[x] += fy * gx[static_cast<size_t>(x - x0)];
+    }
+  }
+  std::vector<int> order;
+  double maxDensity = 0;
+  for (size_t k = 0; k < density.size(); k++) {
+    if (density[k] > 0) order.push_back(static_cast<int>(k));
+    maxDensity = std::max(maxDensity, density[k]);
+  }
+  auto higher = [&](int a, int b) {
+    double da = density[static_cast<size_t>(a)];
+    double db = density[static_cast<size_t>(b)];
+    return da != db ? da > db : a < b;
+  };
+  std::sort(order.begin(), order.end(), higher);
+  const double threshold = persistence * maxDensity;
+  std::vector<int> parent(density.size(), -1);
+  auto find = [&](int x) {
+    while (parent[static_cast<size_t>(x)] != x) {
+      int& p = parent[static_cast<size_t>(x)];
+      p = parent[static_cast<size_t>(p)];
+      x = p;
+    }
+    return x;
+  };
+  for (int cellIndex : order) {
+    int cx = cellIndex % nx;
+    int cy = cellIndex / nx;
+    double level = density[static_cast<size_t>(cellIndex)];
+    int roots[8];
+    int rootCount = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) continue;
+        int x = cx + dx;
+        int y = cy + dy;
+        if (x < 0 || y < 0 || x >= nx || y >= ny) continue;
+        int neighbour = y * nx + x;
+        if (parent[static_cast<size_t>(neighbour)] < 0) continue;
+        int root = find(neighbour);
+        bool seen = false;
+        for (int r = 0; r < rootCount; r++) seen = seen || roots[r] == root;
+        if (!seen) roots[rootCount++] = root;
+      }
+    }
+    if (rootCount == 0) {
+      parent[static_cast<size_t>(cellIndex)] = cellIndex;
+      continue;
+    }
+    int best = roots[0];
+    for (int r = 1; r < rootCount; r++) {
+      if (higher(roots[r], best)) best = roots[r];
+    }
+    parent[static_cast<size_t>(cellIndex)] = best;
+    for (int r = 0; r < rootCount; r++) {
+      if (roots[r] != best && density[static_cast<size_t>(roots[r])] - level < threshold) {
+        parent[static_cast<size_t>(roots[r])] = best;
+      }
+    }
+  }
+  auto zoneOf = [&](const FloatPoint& p) {
+    int x = std::clamp(static_cast<int>((p.x - area.x0) / cell), 0, nx - 1);
+    int y = std::clamp(static_cast<int>((p.y - area.y0) / cell), 0, ny - 1);
+    int k = y * nx + x;
+    return parent[static_cast<size_t>(k)] < 0 ? -1 : find(k);
+  };
+  std::vector<std::pair<int, int>> result;
+  result.reserve(connections.size());
+  for (const Connection& c : connections) result.emplace_back(zoneOf(c.a), zoneOf(c.b));
+  return result;
+}
+
+/// True if a via with padstack at centre keeps the clearances of the board (hole spacing included).
+bool viaFits(RoutingBoard& board, core::library::Padstack* padstack, const geometry::planar::IntPointPtr& centre,
+             int netNo, int clearanceClass) {
+  if (!rules::HoleSpacing::clear(&board, padstack, *centre)) return false;
+  std::vector<int> netNumbers{netNo};
+  geometry::planar::VectorPtr offset = centre->differenceBy(*geometry::planar::Point::ZERO());
+  for (int layer = padstack->fromLayer(); layer <= padstack->toLayer(); layer++) {
+    geometry::planar::ConvexShapePtr shape = padstack->getShape(layer);
+    if (shape == nullptr) continue;
+    geometry::planar::AreaPtr moved = shape->translateBy(*offset);
+    if (!board.checkShape(*moved, layer, netNumbers, clearanceClass)) return false;
+    // Not on a pin, not even of its own net (via in pad).
+    for (Item* item : board.overlappingItems(*moved, layer)) {
+      if (dynamic_cast<board::model::items::Pin*>(item) != nullptr) return false;
+    }
+  }
+  return true;
+}
+
+/// Places the stub via of a backbone: on the border of the zone, inset to keep the via and the
+/// clearance inside, where the airline leaves the zone; if that spot is taken, along the border.
+geometry::planar::IntPointPtr findStubSpot(RoutingBoard& board, const Box& box, const FloatPoint& inside,
+                                           const FloatPoint& outside, core::library::Padstack* padstack,
+                                           int netNo, int clearanceClass, double inset, double step) {
+  // Where the segment inside -> outside leaves the box.
+  double t = 1.0;
+  double dx = outside.x - inside.x;
+  double dy = outside.y - inside.y;
+  if (dx > 0) t = std::min(t, (box.x1 - inside.x) / dx);
+  if (dx < 0) t = std::min(t, (box.x0 - inside.x) / dx);
+  if (dy > 0) t = std::min(t, (box.y1 - inside.y) / dy);
+  if (dy < 0) t = std::min(t, (box.y0 - inside.y) / dy);
+  FloatPoint exit(inside.x + t * dx, inside.y + t * dy);
+  Box inner{box.x0 + inset, box.y0 + inset, box.x1 - inset, box.y1 - inset};
+  if (inner.x0 >= inner.x1 || inner.y0 >= inner.y1) return nullptr;
+  // Tangent of the side that is left: along x for the bottom/top sides, along y otherwise.
+  double toVertical = std::min(std::abs(exit.x - box.x0), std::abs(exit.x - box.x1));
+  double toHorizontal = std::min(std::abs(exit.y - box.y0), std::abs(exit.y - box.y1));
+  bool alongX = toHorizontal <= toVertical;
+  constexpr int MAX_SHIFTS = 24;
+  for (int k = 0; k <= 2 * MAX_SHIFTS; k++) {
+    int shift = (k + 1) / 2 * (k % 2 == 1 ? 1 : -1);  // 0, +1, -1, +2, -2, ...
+    for (int depth = 0; depth < 3; depth++) {          // then a little deeper into the zone
+      double px = exit.x + (alongX ? shift * step : 0);
+      double py = exit.y + (alongX ? 0 : shift * step);
+      double deeper = depth * step;
+      px = std::clamp(px, inner.x0, inner.x1);
+      py = std::clamp(py, inner.y0, inner.y1);
+      if (alongX) py += (exit.y < (box.y0 + box.y1) / 2 ? deeper : -deeper);
+      else px += (exit.x < (box.x0 + box.x1) / 2 ? deeper : -deeper);
+      if (!inner.contains(FloatPoint(px, py)) && depth > 0) continue;
+      auto centre = geometry::planar::IntPoint::make(static_cast<int>(std::lround(px)), static_cast<int>(std::lround(py)));
+      if (viaFits(board, padstack, centre, netNo, clearanceClass)) return centre;
+    }
+  }
+  return nullptr;
+}
+
+/// Debug log: the clearance violations of the board, one line each.
+void logViolations(core::RoutingJob& job, RoutingBoard& board, const std::string& label, const std::vector<int>& stubIds) {
+  if (logger::FRLogger::level() > logger::LogLevel::Debug) return;
+  drc::DesignRulesChecker checker(board);
+  std::vector<drc::ClearanceViolation> violations = checker.getAllClearanceViolations();
+  double mm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  auto describe = [&](Item* item) {
+    std::string text = item->className() + "#" + std::to_string(item->getId());
+    if (item->netCount() > 0) text += " " + board.rules->nets.get(item->getNetNumber(0))->name;
+    if (std::find(stubIds.begin(), stubIds.end(), item->getId()) != stubIds.end()) text += " (stub)";
+    text += " fixed=" + std::to_string(static_cast<int>(item->getFixedState()));
+    return text;
+  };
+  job.logDebug("Zoned routing: " + label + ": " + std::to_string(violations.size()) + " violations");
+  for (const drc::ClearanceViolation& v : violations) {
+    FloatPoint at = v.shape->centreOfGravity();
+    job.logDebug("  " + describe(v.firstItem) + " vs " + describe(v.secondItem) + " layer " + std::to_string(v.layer) +
+                " at " + fmt(at.x / mm, 2) + "," + fmt(at.y / mm, 2) + " mm, " + fmt(v.actualClearance / mm, 3) + " of " +
+                fmt(v.expectedClearance / mm, 3));
+  }
+}
+
+int openConnections(RoutingBoard& board, int firstNet, int lastNet) {
+  int count = 0;
+  for (int net = firstNet; net <= lastNet; net++) {
+    std::vector<Item*> items = board.getConnectableItems(net);
+    if (items.size() < 2) continue;
+    count += drc::NetIncompletes(net, items, board).count();
+  }
+  return count;
+}
+
+}  // namespace
+
+ZonedRouter::ZonedRouter(core::RoutingJob& job) : job_(job) {}
+
+void ZonedRouter::routeZones() {
+  auto started = std::chrono::steady_clock::now();
+  RoutingBoard& board = *job_.board;
+  const settings::AutorouterSettings& autorouterSettings = *job_.routerSettings->autorouter;
+  const double persistence = autorouterSettings.zonedPersistence.value_or(0.2);
+  const int minConnections = autorouterSettings.zonedMinConnections.value_or(16);
+  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
+  const double pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
+                       board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
+  const double sigma = pitch > 0 ? pitch : 0.25 * unitsPerMm;
+
+  std::vector<Connection> connections = collectConnections(board);
+  if (connections.empty()) {
+    job_.logInfo("Zoned routing: no open connections.");
+    return;
+  }
+
+  // ---- zones and their rectangles ----
+  std::vector<std::pair<int, int>> ends = densityZones(connections, sigma, persistence);
+  std::map<int, Zone> byRoot;
+  for (size_t i = 0; i < connections.size(); i++) {
+    if (ends[i].first >= 0 && ends[i].first == ends[i].second) byRoot[ends[i].first].locals.push_back(static_cast<int>(i));
+  }
+  const geometry::planar::IntBox& boardBox = *board.getBoundingBox();
+  const double margin = 2.0 * unitsPerMm;
+  std::vector<Zone> zones;
+  for (auto& [root, zone] : byRoot) {
+    if (static_cast<int>(zone.locals.size()) < minConnections) continue;
+    Box box{INFINITY, INFINITY, -INFINITY, -INFINITY};
+    for (int i : zone.locals) {
+      const Connection& c = connections[static_cast<size_t>(i)];
+      box.x0 = std::min({box.x0, c.a.x, c.b.x});
+      box.y0 = std::min({box.y0, c.a.y, c.b.y});
+      box.x1 = std::max({box.x1, c.a.x, c.b.x});
+      box.y1 = std::max({box.y1, c.a.y, c.b.y});
+    }
+    zone.box = Box{std::max(box.x0 - margin, static_cast<double>(boardBox.ll->x)),
+                   std::max(box.y0 - margin, static_cast<double>(boardBox.ll->y)),
+                   std::min(box.x1 + margin, static_cast<double>(boardBox.ur->x)),
+                   std::min(box.y1 + margin, static_cast<double>(boardBox.ur->y))};
+    zones.push_back(std::move(zone));
+  }
+  // Disjoint rectangles: join the zones whose rectangles overlap.
+  for (bool joined = true; joined;) {
+    joined = false;
+    for (size_t i = 0; i < zones.size() && !joined; i++) {
+      for (size_t j = i + 1; j < zones.size() && !joined; j++) {
+        if (!zones[i].box.overlaps(zones[j].box)) continue;
+        Box& a = zones[i].box;
+        const Box& b = zones[j].box;
+        a = Box{std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1)};
+        zones.erase(zones.begin() + static_cast<long>(j));
+        joined = true;
+      }
+    }
+  }
+  // Connections by rectangle: local if both pins are inside, a stub where one pin is inside.
+  for (Zone& zone : zones) {
+    zone.locals.clear();
+    zone.work = 0;
+  }
+  auto zoneContaining = [&](const FloatPoint& p) {
+    for (size_t z = 0; z < zones.size(); z++) {
+      if (zones[z].box.contains(p)) return static_cast<int>(z);
+    }
+    return -1;
+  };
+  for (size_t i = 0; i < connections.size(); i++) {
+    const Connection& c = connections[i];
+    int za = zoneContaining(c.a);
+    int zb = zoneContaining(c.b);
+    if (za >= 0 && za == zb) {
+      zones[static_cast<size_t>(za)].locals.push_back(static_cast<int>(i));
+      zones[static_cast<size_t>(za)].work += c.length;
+      continue;
+    }
+    if (za >= 0) zones[static_cast<size_t>(za)].stubs.push_back(Stub{static_cast<int>(i), true});
+    if (zb >= 0) zones[static_cast<size_t>(zb)].stubs.push_back(Stub{static_cast<int>(i), false});
+  }
+  zones.erase(std::remove_if(zones.begin(), zones.end(),
+                             [&](const Zone& z) { return static_cast<int>(z.locals.size()) < minConnections; }),
+              zones.end());
+  std::sort(zones.begin(), zones.end(), [](const Zone& a, const Zone& b) {
+    return a.box.x0 != b.box.x0 ? a.box.x0 < b.box.x0 : a.box.y0 < b.box.y0;
+  });
+  if (zones.size() < 2) {
+    job_.logInfo("Zoned routing: " + std::to_string(zones.size()) + " zone(s) with at least " +
+                 std::to_string(minConnections) + " local connections; routing the board as a whole.");
+    return;
+  }
+
+  // The library is shared by the board copies: fill its lazy caches before the threads start.
+  for (int k = 1; k <= board.library->padstacks->count(); k++) {
+    core::library::Padstack* padstack = board.library->padstacks->get(k);
+    if (padstack != nullptr) (void)padstack->getDrillRadius();
+  }
+
+  // ---- one board copy per zone (sequential) ----
+  std::vector<ZoneTask> tasks(zones.size());
+  for (size_t z = 0; z < zones.size(); z++) {
+    ZoneTask& task = tasks[z];
+    task.id = static_cast<int>(z) + 1;
+    task.zone = zones[z];
+    task.board = board.deepCopy();
+    RoutingBoard& copy = *task.board;
+    const Box& box = task.zone.box;
+    std::set<int> zoneNets;
+    for (int i : task.zone.locals) zoneNets.insert(connections[static_cast<size_t>(i)].net);
+    for (const Stub& s : task.zone.stubs) zoneNets.insert(connections[static_cast<size_t>(s.connection)].net);
+    task.firstNewNet = copy.rules->nets.maxNetNumber() + 1;
+    std::map<int, int> newNetOf;
+    for (int net : zoneNets) {
+      rules::Net* original = copy.rules->nets.get(net);
+      rules::Net* zoneNet = copy.rules->nets.add(original->name + "~zone" + std::to_string(task.id), 1, false);
+      zoneNet->setClass(original->getNetClass());
+      newNetOf[net] = zoneNet->netNumber;
+      task.originalNet[zoneNet->netNumber] = net;
+    }
+    // The items of a zone net inside the rectangle move to the zone net.
+    for (int net : zoneNets) {
+      std::vector<Item*> items = copy.getConnectableItems(net);
+      for (Item* item : items) {
+        if (item->netCount() != 1) continue;
+        geometry::planar::IntBoxPtr itemBox = item->boundingBox();
+        if (itemBox == nullptr || itemBox->ll->x <= box.x0 || itemBox->ll->y <= box.y0 || itemBox->ur->x >= box.x1 ||
+            itemBox->ur->y >= box.y1) {
+          continue;
+        }
+        item->assignNetNumbers({newNetOf[net]});
+      }
+    }
+    // Every other net is ignored, its copper fixed.
+    for (int net = 1; net < task.firstNewNet; net++) {
+      rules::Net* other = copy.rules->nets.get(net);
+      if (other != nullptr) other->setIgnoredByAutorouter(true);
+    }
+    for (Trace* trace : copy.getTraces()) {
+      if (trace->netCount() > 0 && trace->getNetNumber(0) >= task.firstNewNet) continue;
+      if (trace->getFixedState() == FixedState::UNFIXED || trace->getFixedState() == FixedState::SHOVE_FIXED) {
+        trace->setFixedState(FixedState::SYSTEM_FIXED);
+      }
+    }
+    for (Via* via : copy.getVias()) {
+      if (via->netCount() > 0 && via->getNetNumber(0) >= task.firstNewNet) continue;
+      if (via->getFixedState() == FixedState::UNFIXED || via->getFixedState() == FixedState::SHOVE_FIXED) {
+        via->setFixedState(FixedState::SYSTEM_FIXED);
+      }
+    }
+    // Copper entirely outside the rectangle goes: the keepout covers it, and its open connections
+    // would count as unrouted in the zone (the autorouter counts the ignored nets too).
+    std::vector<Item*> outside;
+    for (Item* item : copy.getItems()) {
+      if (!item->isConnectableType()) continue;
+      geometry::planar::IntBoxPtr itemBox = item->boundingBox();
+      if (itemBox == nullptr) continue;
+      if (itemBox->ur->x < box.x0 || itemBox->ll->x > box.x1 || itemBox->ur->y < box.y0 || itemBox->ll->y > box.y1) {
+        outside.push_back(item);
+      }
+    }
+    for (Item* item : outside) {
+      // Pins cannot be deleted: without nets they have no open connections.
+      if (item->isDeletionForbidden()) {
+        if (item->netCount() > 0) item->assignNetNumbers({});
+      } else {
+        copy.removeItem(*item);
+      }
+    }
+    for (Item* item : copy.getItems()) task.maxIdBefore = std::max(task.maxIdBefore, item->getId());
+    // Stub vias of the backbones.
+    for (const Stub& stub : task.zone.stubs) {
+      const Connection& c = connections[static_cast<size_t>(stub.connection)];
+      const FloatPoint& inside = stub.insideIsFrom ? c.a : c.b;
+      const FloatPoint& outside = stub.insideIsFrom ? c.b : c.a;
+      rules::Net* original = copy.rules->nets.get(c.net);
+      rules::NetClass* netClass = original->getNetClass();
+      if (netClass == nullptr || netClass->getViaRule() == nullptr || netClass->getViaRule()->viaCount() == 0) {
+        task.stubsMissing++;
+        continue;
+      }
+      const rules::ViaInfoPtr& viaInfo = netClass->getViaRule()->getVia(0);
+      core::library::Padstack* padstack = viaInfo->getPadstack();
+      int clearanceClass = viaInfo->getClearanceClassIndex();
+      geometry::planar::ConvexShapePtr viaShape = padstack->getShape(padstack->fromLayer());
+      double viaRadius = viaShape != nullptr ? 0.5 * std::max(viaShape->boundingBox()->width(),
+                                                              viaShape->boundingBox()->height())
+                                             : sigma;
+      double clearance = copy.rules->clearanceMatrix.getValue(clearanceClass, defaultClass, 0, false);
+      double inset = viaRadius + 2 * clearance;
+      double step = 2 * viaRadius + clearance;
+      geometry::planar::IntPointPtr spot =
+          findStubSpot(copy, box, inside, outside, padstack, newNetOf[c.net], clearanceClass, inset, step);
+      if (spot == nullptr) {
+        task.stubsMissing++;
+        continue;
+      }
+      Via* via = copy.insertVia(padstack, spot, {newNetOf[c.net]}, clearanceClass, FixedState::USER_FIXED,
+                                viaInfo->attachSmdAllowed());
+      if (via == nullptr) {
+        task.stubsMissing++;
+        continue;
+      }
+      task.stubIds.insert(via->getId());
+      task.stubsPlaced++;
+    }
+    // Keepout around the rectangle on every layer.
+    const double outer = 10 * unitsPerMm;
+    Box all{boardBox.ll->x - outer, boardBox.ll->y - outer, boardBox.ur->x + outer, boardBox.ur->y + outer};
+    std::vector<Box> keepouts = {Box{all.x0, all.y0, box.x0, all.y1}, Box{box.x1, all.y0, all.x1, all.y1},
+                                 Box{box.x0, all.y0, box.x1, box.y0}, Box{box.x0, box.y1, box.x1, all.y1}};
+    for (int layer = 0; layer < copy.getLayerCount(); layer++) {
+      for (const Box& k : keepouts) {
+        if (k.x1 <= k.x0 || k.y1 <= k.y0) continue;
+        auto area = std::make_shared<const geometry::planar::IntBox>(
+            static_cast<int>(std::floor(k.x0)), static_cast<int>(std::floor(k.y0)), static_cast<int>(std::ceil(k.x1)),
+            static_cast<int>(std::ceil(k.y1)));
+        copy.insertObstacle(area, layer, defaultClass, FixedState::SYSTEM_FIXED);
+      }
+    }
+    task.unroutedBefore = openConnections(copy, task.firstNewNet, copy.rules->nets.maxNetNumber());
+    auto zoneSettings = std::make_shared<settings::RouterSettings>(job_.routerSettings->clone());
+    zoneSettings->autorouter->zoned = false;
+    if (zoneSettings->optimizer) zoneSettings->optimizer->enabled = false;
+    if (zoneSettings->fanout) zoneSettings->fanout->enabled = false;
+    task.settings = zoneSettings;
+  }
+
+  // ---- zones in parallel, largest first ----
+  int threads = autorouterSettings.maxThreads.value_or(0);
+  if (threads <= 0) threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  threads = std::min(threads, static_cast<int>(tasks.size()));
+  std::vector<size_t> order(tasks.size());
+  for (size_t k = 0; k < order.size(); k++) order[k] = k;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](size_t a, size_t b) { return tasks[a].zone.work > tasks[b].zone.work; });
+  job_.logInfo("Zoned routing: " + std::to_string(tasks.size()) + " zones, " + std::to_string(connections.size()) +
+               " open connections, " + std::to_string(threads) + " threads.");
+  std::atomic<size_t> next{0};
+  auto worker = [&]() {
+    for (;;) {
+      size_t k = next.fetch_add(1);
+      if (k >= order.size()) return;
+      ZoneTask& task = tasks[order[k]];
+      auto zoneStarted = std::chrono::steady_clock::now();
+      try {
+        core::RoutingJob zoneJob;
+        zoneJob.name = job_.name;
+        zoneJob.shortName = job_.shortName + "/zone" + std::to_string(task.id);
+        zoneJob.board = task.board;
+        zoneJob.routerSettings = task.settings;
+        zoneJob.timeoutAt = job_.timeoutAt;  // own stop state: an autorouter stops its thread when done
+        zoneJob.state = core::RoutingJobState::RUNNING;
+        pipeline::BatchAutorouter autorouter(zoneJob);
+        autorouter.runBatchLoop();
+        task.board->finishAutoroute();
+        task.unroutedAfter = openConnections(*task.board, task.firstNewNet, task.board->rules->nets.maxNetNumber());
+        task.ok = true;
+      } catch (const std::exception& e) {
+        task.error = e.what();
+      }
+      task.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - zoneStarted).count();
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int t = 0; t < threads; t++) pool.emplace_back(worker);
+  for (std::thread& t : pool) t.join();
+
+  // ---- merge in zone order ----
+  int mergedTraces = 0;
+  int mergedVias = 0;
+  for (ZoneTask& task : tasks) {
+    double width = (task.zone.box.x1 - task.zone.box.x0) / unitsPerMm;
+    double height = (task.zone.box.y1 - task.zone.box.y0) / unitsPerMm;
+    if (!task.ok) {
+      job_.logWarning("Zoned routing: zone " + std::to_string(task.id) + " failed: " + task.error);
+      continue;
+    }
+    job_.logInfo("Zoned routing: zone " + std::to_string(task.id) + " " + fmt(width, 1) + "x" + fmt(height, 1) +
+                 " mm, " + std::to_string(task.zone.locals.size()) + " local connections, " +
+                 std::to_string(task.stubsPlaced) + " stubs (" + std::to_string(task.stubsMissing) +
+                 " not placed), open " + std::to_string(task.unroutedBefore) + " -> " +
+                 std::to_string(task.unroutedAfter) + ", " + fmt(task.seconds, 2) + " s.");
+    std::vector<Item*> created;
+    for (Item* item : task.board->getItems()) {
+      if (item->getId() <= task.maxIdBefore || item->netCount() != 1) continue;
+      if (item->getNetNumber(0) < task.firstNewNet) continue;
+      if (dynamic_cast<Trace*>(item) == nullptr && dynamic_cast<Via*>(item) == nullptr) continue;
+      created.push_back(item);
+    }
+    std::sort(created.begin(), created.end(), [](Item* a, Item* b) { return a->getId() < b->getId(); });
+    for (Item* item : created) {
+      int originalNet = task.originalNet[item->getNetNumber(0)];
+      if (auto* trace = dynamic_cast<board::model::trace::PolylineTrace*>(item)) {
+        board.insertTraceWithoutCleaning(trace->polyline(), trace->getLayer(), trace->getHalfWidth(), {originalNet},
+                                         trace->clearanceClassIndex(), trace->getFixedState());
+        mergedTraces++;
+      } else if (auto* via = dynamic_cast<Via*>(item)) {
+        Via* merged = board.insertVia(via->getPadstack(), via->getCenter(), {originalNet}, via->clearanceClassIndex(),
+                                      via->getFixedState(), via->attachAllowed);
+        if (merged != nullptr && task.stubIds.count(via->getId()) > 0) stubViaIds_.push_back(merged->getId());
+        mergedVias++;
+      }
+    }
+    task.board.reset();
+  }
+  logViolations(job_, board, "after merge", stubViaIds_);
+  double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  job_.logInfo("Zoned routing: merged " + std::to_string(mergedTraces) + " traces and " + std::to_string(mergedVias) +
+               " vias (" + std::to_string(stubViaIds_.size()) + " stub vias) in " + fmt(seconds, 2) +
+               " s; the backbones follow in the routing stage.");
+}
+
+void ZonedRouter::cleanupStubs() {
+  if (stubViaIds_.empty()) return;
+  RoutingBoard& board = *job_.board;
+  int removed = 0;
+  int kept = 0;
+  for (int id : stubViaIds_) {
+    auto* via = dynamic_cast<Via*>(board.getItem(id));
+    if (via == nullptr) continue;
+    via->setFixedState(FixedState::UNFIXED);
+    int traces = 0;
+    int layer = -1;
+    bool oneLayer = true;
+    bool others = false;
+    for (Item* contact : via->getNormalContacts()) {
+      if (auto* trace = dynamic_cast<Trace*>(contact)) {
+        traces++;
+        if (layer < 0) layer = trace->getLayer();
+        else if (layer != trace->getLayer()) oneLayer = false;
+      } else {
+        others = true;
+      }
+    }
+    if (others || traces < 2 || !oneLayer || via->netCount() != 1) {
+      kept++;
+      continue;
+    }
+    int net = via->getNetNumber(0);
+    int before = drc::NetIncompletes(net, board.getConnectableItems(net), board).count();
+    core::library::Padstack* padstack = via->getPadstack();
+    geometry::planar::PointPtr centre = via->getCenter();
+    int clearanceClass = via->clearanceClassIndex();
+    bool attach = via->attachAllowed;
+    board.removeItem(*via);
+    int after = drc::NetIncompletes(net, board.getConnectableItems(net), board).count();
+    if (after > before) {  // the traces did not meet: the via stays
+      board.insertVia(padstack, centre, {net}, clearanceClass, FixedState::UNFIXED, attach);
+      kept++;
+    } else {
+      removed++;
+    }
+  }
+  logViolations(job_, board, "after cleanup", {});
+  job_.logInfo("Zoned routing: " + std::to_string(removed) + " stub vias removed (traces on one layer), " +
+               std::to_string(kept) + " kept.");
+  stubViaIds_.clear();
+}
+
+}  // namespace freerouting::autoroute::zoned

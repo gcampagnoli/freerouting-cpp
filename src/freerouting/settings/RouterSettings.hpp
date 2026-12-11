@@ -107,6 +107,10 @@ struct AutorouterSettings {
   std::optional<double> fanoutViaPadGap;
   std::optional<std::string> ballEscapeOrder;
   std::optional<bool> exitStubs;
+  /// Zoned routing (ZonedRouter): zones routed in parallel before the backbones; off by default.
+  std::optional<bool> zoned;
+  std::optional<double> zonedPersistence;
+  std::optional<int> zonedMinConnections;
 };
 
 struct OptimizerSettings {

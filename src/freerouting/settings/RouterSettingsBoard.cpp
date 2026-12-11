@@ -177,6 +177,9 @@ int copyAutorouter(const AutorouterSettings& s, AutorouterSettings& t) {
   copyScalar(s.fanoutViaPadGap, t.fanoutViaPadGap, c);
   copyScalar(s.ballEscapeOrder, t.ballEscapeOrder, c);
   copyScalar(s.exitStubs, t.exitStubs, c);
+  copyScalar(s.zoned, t.zoned, c);
+  copyScalar(s.zonedPersistence, t.zonedPersistence, c);
+  copyScalar(s.zonedMinConnections, t.zonedMinConnections, c);
   return c;
 }
 

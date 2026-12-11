@@ -1,5 +1,6 @@
 #include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
 
+#include "freerouting/autoroute/zoned/ZonedRouter.hpp"
 #include "freerouting/autoroute/pipeline/BallFields.hpp"
 #include "freerouting/autoroute/pipeline/BatchAutorouter.hpp"
 #include "freerouting/autoroute/pipeline/BatchOptimizer.hpp"
@@ -89,6 +90,11 @@ void RoutingPipeline::runRoutingStage() {
     job_.stage = core::RoutingStage::ROUTING;
   }
   if (routerEnabled && !job_.thread->isStopAutoRouterRequested()) {
+    std::unique_ptr<zoned::ZonedRouter> zonedRouter;
+    if (rs.autorouter->zoned == std::optional<bool>(true) && job_.board != nullptr) {
+      zonedRouter = std::make_unique<zoned::ZonedRouter>(job_);
+      zonedRouter->routeZones();
+    }
     std::vector<const RoutingFallback::Strategy*> strategies = RoutingFallback::parse(rs, [this](const std::string& name) {
       job_.logWarning("Unknown routing fallback strategy '" + name + "' ignored; known strategies: " +
                       knownStrategyNames() + ".");
@@ -109,6 +115,7 @@ void RoutingPipeline::runRoutingStage() {
     if (RoutingSupervisor::explores(rs)) {
       autorouter_ = fallback.explore(job_, autorouter_);
     }
+    if (zonedRouter) zonedRouter->cleanupStubs();
   } else if (rs.isFanoutEnabled() && !job_.thread->isStopAutoRouterRequested()) {
     std::optional<int> originalMaxPasses = rs.autorouter->maxPasses;
     try {

@@ -256,6 +256,9 @@ const std::vector<Field<AutorouterSettings>>& autorouterFields() {
       LEAF(T, "fanout_via_pad_gap", fanoutViaPadGap, parseDouble),
       LEAF(T, "ball_escape_order", ballEscapeOrder, asString),
       LEAF(T, "exit_stubs", exitStubs, parseBool),
+      LEAF(T, "zoned", zoned, parseBool),
+      LEAF(T, "zoned_persistence", zonedPersistence, parseDouble),
+      LEAF(T, "zoned_min_connections", zonedMinConnections, parseInt),
   };
   return f;
 }
