@@ -86,7 +86,11 @@ not affected. `freerouting_cli -de board.dsn -study -` prints the zone analysis 
 6. **Rectangles.**
    - A zone's area is the bounding box of the pins of its local connections, plus 2 mm on every
      side, clipped to the board.
-   - Zones whose rectangles overlap are joined (their union box), until no two rectangles overlap.
+   - Two zones whose rectangles overlap are cut apart by a line between their centres (the mean of
+     their connection midpoints), across the axis where the centres lie further apart; the
+     connections across the line become backbones. Only zones whose centres are within 4 mm are
+     joined (union box). This repeats until no two rectangles overlap. (Joining every overlap made
+     one rectangle of most of a dense board.)
    - The connections are then assigned again by rectangle. A connection is local if both pins lie
      inside the same rectangle. A pin of a backbone that lies inside a rectangle gets a stub there.
    - Zones left with fewer than `zoned_min_connections` local connections are dropped. The rest are
