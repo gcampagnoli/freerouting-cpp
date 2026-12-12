@@ -96,6 +96,15 @@ struct ZoneRouteResult {
   double setupSeconds = 0;
   double routeSeconds = 0;
   std::string violationsBefore;
+  /// The connections left open (at most 200): net, ends (component-pin, or "via"/item kind), and
+  /// the airline in board units.
+  struct Open {
+    std::string net;
+    std::string from;
+    std::string to;
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  };
+  std::vector<Open> open;
 };
 
 /// Routes one rectangle (board units) of the job board as a zone of the zoned router: the open
@@ -105,6 +114,63 @@ struct ZoneRouteResult {
 /// the job board first, so the zone is routed from scratch. Uses the job's router settings
 /// (optimizer and fanout off) and job.timeoutAt.
 ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, double x1, double y1, bool ripUp);
+
+/// Options of placeAndRouteZone.
+struct ZonePlaceOptions {
+  double spacingMm = 0;        // free space between bodies; 0 = 2 x (track width + clearance)
+  double stepMm = 0.5;         // grid of the candidate positions
+  double searchRadiusMm = 15;  // around the target of a part
+  int candidates = 3;          // positions routed per part before the best one is kept
+  int passesPerPart = 3;       // autorouter passes after each part
+  bool ripUp = true;           // as in routeZoneRect
+  bool keepConnectors = true;  // connectors (J, P, CN, X, CON, USB...) stay where they are
+  bool focused = true;         // after a part, route only its nets; the rest stays fixed
+  int finalPasses = 0;         // full passes at the end; 0 = the job's setting
+};
+
+/// A component placed by placeAndRouteZone (board units, Specctra rotation).
+struct ZonePlacedPart {
+  std::string name;
+  double x = 0, y = 0;
+  double rotation = 0;
+  bool front = true;
+  int turnedBy = 0;    // degrees added to the original rotation (0, 90, 180, 270)
+  int tries = 0;       // positions routed
+  int openAfter = 0;   // open connections of the zone after its routing
+  bool routed = true;  // false: placed without routing (time out)
+  int order = 0;
+};
+
+struct ZonePlaceResult {
+  bool ok = false;
+  std::string error;
+  std::string anchor;  // the first part (most signal pins), rotated towards its long connections
+  std::vector<ZonePlacedPart> parts;
+  int localConnections = 0;
+  int backbones = 0;
+  int unroutedAfter = 0;
+  int routerRuns = 0;
+  int traces = 0;
+  int vias = 0;
+  double traceLengthMm = 0;
+  double seconds = 0;
+  int poseMismatches = 0;
+  /// Wiring copied onto the job board, with the parts at their new poses.
+  int finalOpenBefore = 0;     // open connections before the final full routing
+  int mergedTraces = 0;
+  int mergedVias = 0;  // self check: pins not where the placement predicted them
+};
+
+/// Constructive placement of one rectangle (board units), routed piece by piece on a zone copy of the
+/// job board (as routeZoneRect). The moveable components of the rectangle are lifted; the one with
+/// the most signal pins stays at its place, turned (0/90/180/270) so its pins lie nearest their
+/// fixed ends (border stub vias, fixed pins). Then, one at a time, the part sharing most nets with
+/// the placed ones goes to the free spot (spacing kept, its side or through hole) nearest the pins it
+/// connects to, in the best of four turns, and the zone is routed at once; when the part leaves
+/// connections open, the next candidates are tried and the best is kept. The job board is not
+/// changed (but for ripUp); the result gives the poses.
+ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, double x1, double y1,
+                                  const ZonePlaceOptions& options);
 
 class ZonedRouter {
  public:

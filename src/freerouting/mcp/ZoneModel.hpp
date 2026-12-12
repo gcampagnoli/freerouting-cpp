@@ -28,7 +28,7 @@ inline constexpr const char* kZoneEdgePrefix = "FR_EDGE_";
 
 /// The cadmust-model/1 document of a zone; summary receives the counts and the outlines in mm.
 Json buildZoneModel(board::facade::RoutingBoard& board, const autoroute::zoned::ZoneDetail& zone, int zoneId,
-                    double fill, Json& summary);
+                    double fill, double routingHalo, Json& summary);
 
 /// The placements of an optimized zone model and what they need from the board.
 Json checkZonePlacement(board::facade::RoutingBoard& board, const Json& model);

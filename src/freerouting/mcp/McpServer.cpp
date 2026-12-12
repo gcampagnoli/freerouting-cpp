@@ -1,4 +1,6 @@
 #include "freerouting/mcp/McpServer.hpp"
+#include "freerouting/board/model/structure/Unit.hpp"
+#include "freerouting/board/state/Communication.hpp"
 #include "freerouting/mcp/ZoneModel.hpp"
 
 #include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
@@ -614,6 +616,9 @@ Json toolList() {
                                               {"description", "Orientations (KiCad degrees) every moveable footprint "
                                                               "may take, e.g. [0, 180]; written as allowed_angles_deg "
                                                               "(CadMust-Neo C++). Default: any."}})},
+              {"routingHalo", prop("number", "Escape room around each footprint: this scale x (track width + "
+                                             "clearance) x the signal pads of its busiest side / the signal layers, "
+                                             "written as the footprint's clearance ring (default 0 = none).")},
               {"allowedAnglesByReference", prop("object", "Per reference, e.g. {\"U3\": [0, 90]}; wins over "
                                                           "allowedAngles.")},
               {"outputPath", prop("string", "Write the model here; without it the model is returned inline.")},
@@ -651,6 +656,42 @@ Json toolList() {
                                           {"description", "Footprint boxes overlapping components outside the zone."}})},
               {"fitsBoard", prop("boolean", "The cropped area lies in the board outline.")},
               {"boardGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the board outline.")}}))));
+  tools.push(tool(
+      "place_route_zone",
+      "C++ only: places one zone piece by piece and routes it at once. The part with the most signal pins stays "
+      "at its place, turned so its pins face their long connections; then each part goes, in order of the nets "
+      "it shares with the placed ones, to the free spot nearest the pins it connects to, and the zone is "
+      "routed; when it leaves connections open, other spots are tried. Writes the placed zone model "
+      "(cadmust-model/1); route_zone_placement checks it from scratch.",
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+              {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+              {"jobId", prop("string", "Use the input of this job.")},
+              {"zoneId", prop("integer", "Zone number (get_board_zones).")},
+              {"persistence", prop("number", "As get_board_zones.")},
+              {"minConnections", prop("integer", "As get_board_zones.")},
+              {"fill", prop("number", "Outline of the zone as extract_zone_model (default 0.5).")},
+              {"spacingMm", prop("number", "Free space between bodies (default 2 x (track width + clearance)).")},
+              {"stepMm", prop("number", "Grid of the candidate positions (default 0.5).")},
+              {"searchRadiusMm", prop("number", "Search radius around the target of a part (default 15).")},
+              {"candidates", prop("integer", "Positions routed per part at most (default 3).")},
+              {"passesPerPart", prop("integer", "Autorouter passes after each part (default 3).")},
+              {"focused", prop("boolean", "After each part route only its nets, with the copper of the "
+                                          "other nets fixed (default true); false routes the whole zone.")},
+              {"finalPasses", prop("integer", "Passes of the last full routing (default: the job's).")},
+              {"keepConnectors", prop("boolean", "Connectors (references J, P, CN, X, CON, USB) keep their "
+                                                 "place (default true).")},
+              {"timeoutSeconds", prop("number", "Budget in seconds (default 600); later parts are placed "
+                                                "without routing.")},
+              {"outputPath", prop("string", "Write the placed model here; without it the model is inline.")},
+              {"outputSesPath", prop("string", "Write a Specctra session here: the whole board with the zone parts "
+                                               "at their new places and the zone routed as the placer routed it "
+                                               "(the wiring of the zone's nets outside the zone is taken out).")},
+              {"expectedRevision", expectedRevisionProp()}},
+             {"zoneId"}),
+      withEnvelope(schema({{"anchor", prop("string", "The first part placed.")},
+                           {"unroutedAfter", prop("integer", "Open connections after the last routing.")},
+                           {"parts", prop("array", "Order, reference, KiCad mm and angle, turn, tries, "
+                                                   "openAfter, routed.")}}))));
   Json zoneRouting = prop("object", "localConnections, backbones, stubsPlaced, stubsMissing, rippedUp, unroutedBefore, "
                                     "unroutedAfter, completion, traces, vias, traceLengthMm, setupSeconds, "
                                     "routeSeconds, violationsBefore.");
@@ -1088,7 +1129,8 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                std::to_string(zone.zoneCount) + " zones with these parameters)");
     }
     Json summary;
-    Json model = buildZoneModel(*routingJob.board, zone, zoneId, fill, summary);
+    double routingHalo = arg(args, "routingHalo").isNumber() ? arg(args, "routingHalo").asNumber() : 0.0;
+    Json model = buildZoneModel(*routingJob.board, zone, zoneId, fill, routingHalo, summary);
     // Allowed orientations (CadMust-Neo C++ key allowed_angles_deg): allowedAngles for every
     // moveable footprint, allowedAnglesByReference per reference (wins over allowedAngles).
     Json warnings = Json::array();
@@ -1208,6 +1250,133 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                                                 : "OK";
     return envelope(status, revision, warnings, violations, next, result);
   }
+  if (name == "place_route_zone") {
+    core::RoutingJob routingJob;
+    std::string designName;
+    std::string revision;
+    if (std::optional<Json> stale = loadDesign(routingJob, designName, revision)) return *stale;
+    double persistence = 0;
+    int minConnections = 0;
+    zoneParameters(routingJob, persistence, minConnections);
+    if (!arg(args, "zoneId").isNumber()) throw std::runtime_error("zoneId is required");
+    int zoneId = static_cast<int>(arg(args, "zoneId").asNumber());
+    double fill = arg(args, "fill").isNumber() ? arg(args, "fill").asNumber() : 0.5;
+    autoroute::zoned::ZoneDetail zone =
+        autoroute::zoned::findZoneDetail(*routingJob.board, persistence, minConnections, zoneId);
+    if (!zone.found) {
+      throw std::runtime_error("no zone " + std::to_string(zoneId) + " (the design has " +
+                               std::to_string(zone.zoneCount) + " zones with these parameters)");
+    }
+    Json summary;
+    Json model = buildZoneModel(*routingJob.board, zone, zoneId, fill, 0.0, summary);
+    ZoneRect rect = zoneModelRect(*routingJob.board, model);
+    autoroute::zoned::ZonePlaceOptions options;
+    auto number = [&](const char* key, double& field) {
+      if (arg(args, key).isNumber()) field = arg(args, key).asNumber();
+    };
+    auto integer = [&](const char* key, int& field) {
+      if (arg(args, key).isNumber()) field = static_cast<int>(arg(args, key).asNumber());
+    };
+    number("spacingMm", options.spacingMm);
+    number("stepMm", options.stepMm);
+    number("searchRadiusMm", options.searchRadiusMm);
+    integer("candidates", options.candidates);
+    integer("passesPerPart", options.passesPerPart);
+    integer("finalPasses", options.finalPasses);
+    if (arg(args, "keepConnectors").isBool()) options.keepConnectors = arg(args, "keepConnectors").asBool();
+    if (arg(args, "focused").isBool()) options.focused = arg(args, "focused").asBool();
+    double timeout = arg(args, "timeoutSeconds").isNumber() ? arg(args, "timeoutSeconds").asNumber() : 600.0;
+    routingJob.timeoutAt =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout * 1000));
+    const double upm = routingJob.board->communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+    autoroute::zoned::ZonePlaceResult placed =
+        autoroute::zoned::placeAndRouteZone(routingJob, rect.x0, rect.y0, rect.x1, rect.y1, options);
+
+    // The placed model: the extract with the new poses (KiCad nm, y down, back = rotation + 180).
+    std::map<std::string, const autoroute::zoned::ZonePlacedPart*> byName;
+    for (const auto& part : placed.parts) byName[part.name] = &part;
+    Json footprints = Json::array();
+    Json parts = Json::array();
+    for (const Json& fp : model["footprints"].items()) {
+      auto it = byName.find(fp["reference"].asString());
+      if (it == byName.end()) {
+        footprints.push(fp);
+        continue;
+      }
+      const auto& part = *it->second;
+      double angle = std::fmod(part.front ? part.rotation : part.rotation + 180.0, 360.0);
+      if (angle < 0) angle += 360.0;
+      Json copy = fp;
+      copy.set("x", static_cast<long long>(std::llround(part.x / upm * 1e6)));
+      copy.set("y", static_cast<long long>(std::llround(-part.y / upm * 1e6)));
+      copy.set("angle_deg", angle);
+      footprints.push(copy);
+    }
+    for (const auto& part : placed.parts) {
+      double angle = std::fmod(part.front ? part.rotation : part.rotation + 180.0, 360.0);
+      if (angle < 0) angle += 360.0;
+      parts.push(Json::object({{"order", part.order},
+                               {"reference", part.name},
+                               {"xMm", part.x / upm},
+                               {"yMm", -part.y / upm},
+                               {"angleDeg", angle},
+                               {"turnedByDeg", part.turnedBy},
+                               {"tries", part.tries},
+                               {"openAfter", part.openAfter},
+                               {"routed", part.routed}}));
+    }
+    model.set("footprints", footprints);
+    std::string out = argString(args, "outputPath");
+    Json result = Json::object({{"design", designName},
+                                {"zone", zoneId},
+                                {"outline", summary["outline"]},
+                                {"anchor", placed.anchor},
+                                {"localConnections", placed.localConnections},
+                                {"backbones", placed.backbones},
+                                {"unroutedAfter", placed.unroutedAfter},
+                                {"traces", placed.traces},
+                                {"vias", placed.vias},
+                                {"traceLengthMm", placed.traceLengthMm},
+                                {"routerRuns", placed.routerRuns},
+                                {"seconds", placed.seconds},
+                                {"poseMismatches", placed.poseMismatches},
+                                {"parts", parts}});
+    result.set("finalOpenBefore", placed.finalOpenBefore);
+    result.set("mergedTraces", placed.mergedTraces);
+    result.set("mergedVias", placed.mergedVias);
+    if (std::string ses = argString(args, "outputSesPath"); !ses.empty()) {
+      std::ostringstream text;
+      io::specctra::SesWriter::write(*routingJob.board, text, routingJob.name.empty() ? designName : routingJob.name);
+      writeFile(ses, text.str());
+      result.set("outputSesPath", ses);
+    }
+    if (!out.empty()) {
+      writeFile(out, model.dump());
+      result.set("outputPath", out);
+    } else {
+      result.set("model", model);
+    }
+    Json warnings = Json::array();
+    Json violations = Json::array();
+    Json next = Json::array();
+    int unroutedParts = 0;
+    for (const auto& part : placed.parts) unroutedParts += part.routed ? 0 : 1;
+    if (unroutedParts > 0) {
+      warnings.push(std::to_string(unroutedParts) + " part(s) placed without routing: the time ran out.");
+    }
+    if (placed.poseMismatches > 0) {
+      warnings.push(std::to_string(placed.poseMismatches) + " pin(s) not where the placement predicted them.");
+    }
+    if (!placed.ok) violations.push(Json::object({{"type", "placement_failed"}, {"error", placed.error}}));
+    if (placed.unroutedAfter > 0) {
+      violations.push(Json::object({{"type", "unrouted"}, {"count", placed.unroutedAfter}}));
+    }
+    next.push(action("route_zone_placement",
+                     "route_zone_placement(modelPath=" + (out.empty() ? std::string("<model>") : out) +
+                         ") routes the placement from scratch and compares it with the original."));
+    return envelope(violations.items().empty() ? "OK" : "NEEDS_ATTENTION", revision, warnings, violations, next,
+                    result);
+  }
   if (name == "route_zone_placement") {
     std::string bytes;
     std::string designName;
@@ -1256,6 +1425,17 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                {"routeSeconds", r.routeSeconds},
                                {"violationsBefore", r.violationsBefore}});
       if (!r.error.empty()) out.set("error", r.error);
+      const double upm = routingJob.board->communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+      Json openList = Json::array();
+      for (const auto& o : r.open) {
+        openList.push(Json::object({{"net", o.net},
+                                    {"from", o.from},
+                                    {"to", o.to},
+                                    {"fromMm", Json::array({Json(o.x0 / upm), Json(-o.y0 / upm)})},
+                                    {"toMm", Json::array({Json(o.x1 / upm), Json(-o.y1 / upm)})},
+                                    {"lengthMm", std::hypot(o.x1 - o.x0, o.y1 - o.y0) / upm}}));
+      }
+      out.set("open", openList);
       return std::make_pair(out, r);
     };
     auto [placedJson, placedResult] = route(placedBytes);

@@ -36,6 +36,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
+#include <limits>
 #include <map>
 #include <numbers>
 #include <set>
@@ -895,17 +897,28 @@ ZoneDetail findZoneDetail(board::facade::RoutingBoard& board, double persistence
   return detail;
 }
 
-ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, double x1, double y1, bool ripUp) {
-  ZoneRouteResult result;
-  auto started = std::chrono::steady_clock::now();
-  RoutingBoard& board = *job.board;
-  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
-  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
-  const double pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
-                       board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
-  const double sigma = pitch > 0 ? pitch : 0.25 * unitsPerMm;
-  Box box{x0, y0, x1, y1};
+namespace {
 
+/// A rectangle of the job board as a zone task: with ripUp the wiring of the nets with a pin inside
+/// goes first; the open connections inside are local, those leaving it are stubs. The board copy is
+/// prepared (prepareZoneTask) only when the zone has a connection.
+struct RectTask {
+  ZoneTask task;
+  std::vector<Connection> connections;
+  int rippedUp = 0;
+  double unitsPerMm = 0;
+  double pitch = 0;
+  bool prepared = false;
+};
+
+RectTask makeRectTask(core::RoutingJob& job, const Box& box, bool ripUp) {
+  RectTask rt;
+  RoutingBoard& board = *job.board;
+  rt.unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
+  rt.pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
+             board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
+  const double sigma = rt.pitch > 0 ? rt.pitch : 0.25 * rt.unitsPerMm;
   if (ripUp) {
     std::set<int> nets;
     for (Item* item : board.getItems()) {
@@ -926,38 +939,63 @@ ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, doubl
     for (Item* item : wiring) {
       if (item->isDeletionForbidden()) item->setFixedState(FixedState::UNFIXED);
       board.removeItem(*item);
-      result.rippedUp++;
+      rt.rippedUp++;
     }
   }
-
-  std::vector<Connection> connections = collectConnections(board);
-  ZoneTask task;
-  task.id = 1;
-  task.zone.box = box;
-  for (size_t i = 0; i < connections.size(); i++) {
-    const Connection& c = connections[i];
+  rt.connections = collectConnections(board);
+  rt.task.id = 1;
+  rt.task.zone.box = box;
+  for (size_t i = 0; i < rt.connections.size(); i++) {
+    const Connection& c = rt.connections[i];
     bool a = box.contains(c.a);
     bool b = box.contains(c.b);
     if (a && b) {
-      task.zone.locals.push_back(static_cast<int>(i));
-      task.zone.work += c.length;
+      rt.task.zone.locals.push_back(static_cast<int>(i));
+      rt.task.zone.work += c.length;
     } else if (a || b) {
-      task.zone.stubs.push_back(Stub{static_cast<int>(i), a});
+      rt.task.zone.stubs.push_back(Stub{static_cast<int>(i), a});
     }
   }
-  result.localConnections = static_cast<int>(task.zone.locals.size());
-  result.backbones = static_cast<int>(task.zone.stubs.size());
-  if (task.zone.locals.empty() && task.zone.stubs.empty()) {
-    result.ok = true;
-    result.setupSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    return result;
-  }
+  if (rt.task.zone.locals.empty() && rt.task.zone.stubs.empty()) return rt;
   for (int k = 1; k <= board.library->padstacks->count(); k++) {
     core::library::Padstack* padstack = board.library->padstacks->get(k);
     if (padstack != nullptr) (void)padstack->getDrillRadius();
   }
-  prepareZoneTask(board, connections, task, *job.routerSettings, unitsPerMm, defaultClass, sigma,
+  prepareZoneTask(board, rt.connections, rt.task, *job.routerSettings, rt.unitsPerMm, defaultClass, sigma,
                   *board.getBoundingBox());
+  rt.prepared = true;
+  return rt;
+}
+
+/// Traces and vias the router added to the zone copy (stub vias not counted).
+void countRouting(ZoneTask& task, double unitsPerMm, int& traces, int& vias, double& lengthMm) {
+  for (Item* item : task.board->getItems()) {
+    if (item->getId() <= task.maxIdBefore || item->netCount() != 1) continue;
+    if (item->getNetNumber(0) < task.firstNewNet || task.stubIds.count(item->getId()) > 0) continue;
+    if (auto* trace = dynamic_cast<Trace*>(item)) {
+      traces++;
+      lengthMm += trace->getLength() / unitsPerMm;
+    } else if (dynamic_cast<Via*>(item) != nullptr) {
+      vias++;
+    }
+  }
+}
+
+}  // namespace
+
+ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, double x1, double y1, bool ripUp) {
+  ZoneRouteResult result;
+  auto started = std::chrono::steady_clock::now();
+  RectTask rt = makeRectTask(job, Box{x0, y0, x1, y1}, ripUp);
+  ZoneTask& task = rt.task;
+  result.rippedUp = rt.rippedUp;
+  result.localConnections = static_cast<int>(task.zone.locals.size());
+  result.backbones = static_cast<int>(task.zone.stubs.size());
+  if (!rt.prepared) {
+    result.ok = true;
+    result.setupSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return result;
+  }
   result.stubsPlaced = task.stubsPlaced;
   result.stubsMissing = task.stubsMissing;
   result.unroutedBefore = task.unroutedBefore;
@@ -970,17 +1008,543 @@ ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, doubl
   result.unroutedAfter = task.unroutedAfter;
   result.routeSeconds = task.seconds;
   if (task.ok) {
-    for (Item* item : task.board->getItems()) {
-      if (item->getId() <= task.maxIdBefore || item->netCount() != 1) continue;
-      if (item->getNetNumber(0) < task.firstNewNet || task.stubIds.count(item->getId()) > 0) continue;
-      if (auto* trace = dynamic_cast<Trace*>(item)) {
-        result.traces++;
-        result.traceLengthMm += trace->getLength() / unitsPerMm;
-      } else if (dynamic_cast<Via*>(item) != nullptr) {
-        result.vias++;
+    countRouting(task, rt.unitsPerMm, result.traces, result.vias, result.traceLengthMm);
+    RoutingBoard& copy = *task.board;
+    auto describe = [&](Item* item) -> std::string {
+      if (auto* pin = dynamic_cast<board::model::items::Pin*>(item)) {
+        std::string component = pin->componentName().value_or("?");
+        return component + "-" + pin->name().value_or("?");
+      }
+      if (dynamic_cast<Via*>(item) != nullptr) return task.stubIds.count(item->getId()) > 0 ? "stub" : "via";
+      return "trace";
+    };
+    for (int net = task.firstNewNet; net <= copy.rules->nets.maxNetNumber() && result.open.size() < 200; net++) {
+      std::vector<Item*> items = copy.getConnectableItems(net);
+      if (items.size() < 2) continue;
+      drc::NetIncompletes incompletes(net, items, copy);
+      for (const drc::AirLine& line : incompletes.getIncompletes()) {
+        std::string name = line.net != nullptr ? line.net->name : std::to_string(net);
+        size_t cut = name.rfind("~zone");
+        if (cut != std::string::npos) name = name.substr(0, cut);
+        result.open.push_back(ZoneRouteResult::Open{name, describe(line.fromItem), describe(line.toItem),
+                                                    line.fromCorner.x, line.fromCorner.y, line.toCorner.x,
+                                                    line.toCorner.y});
       }
     }
   }
+  return result;
+}
+
+namespace {
+
+using board::model::items::Pin;
+using board::model::structure::Component;
+using geometry::planar::IntPoint;
+using geometry::planar::IntPointPtr;
+
+/// A moveable part: its pins and body relative to its location, at the original pose.
+struct PartGeometry {
+  int componentId = 0;
+  std::string name;
+  FloatPoint origin;               // original location
+  std::vector<int> pinIds;
+  std::vector<FloatPoint> pinOffsets;
+  std::vector<int> pinNets;        // zone net of each pin, 0 none
+  double bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;  // body box relative to the location
+  bool front = true;
+  bool through = false;
+  int signalPins = 0;
+};
+
+/// Rotation by quarter x 90 degrees, as FloatPoint::rotate (counter clockwise, board frame).
+FloatPoint turn(const FloatPoint& p, int quarter) {
+  switch (((quarter % 4) + 4) % 4) {
+    case 1: return FloatPoint(-p.y, p.x);
+    case 2: return FloatPoint(-p.x, -p.y);
+    case 3: return FloatPoint(p.y, -p.x);
+    default: return p;
+  }
+}
+
+Box turnedBox(const PartGeometry& g, const FloatPoint& at, int quarter) {
+  FloatPoint a = turn(FloatPoint(g.bx0, g.by0), quarter);
+  FloatPoint b = turn(FloatPoint(g.bx1, g.by1), quarter);
+  return Box{at.x + std::min(a.x, b.x), at.y + std::min(a.y, b.y), at.x + std::max(a.x, b.x),
+             at.y + std::max(a.y, b.y)};
+}
+
+std::vector<Item*> componentItems(RoutingBoard& board, int componentId) {
+  std::vector<Item*> items;
+  for (Item* item : board.getItems()) {
+    if (item->getComponentId() == componentId) items.push_back(item);
+  }
+  return items;
+}
+
+/// Moves a component (all its items) to target, turned by quarter x 90 degrees about its location.
+void moveComponent(RoutingBoard& board, int componentId, const FloatPoint& target, int quarter) {
+  Component* component = board.components.get(componentId);
+  std::vector<Item*> items = componentItems(board, componentId);
+  for (Item* item : items) board.searchTreeManager->remove(*item);
+  IntPointPtr location = component->getLocation()->toFloat().round();
+  if (quarter % 4 != 0) {
+    double angle = 90.0 * (quarter % 4);
+    component->rotate(angle, *location, board.components.getFlipStyleRotateFirst());
+    for (Item* item : items) item->rotateApprox(angle, location->toFloat());
+  }
+  IntPointPtr to = target.round();
+  geometry::planar::VectorPtr shift = to->differenceBy(*location);
+  component->translateBy(*shift);
+  for (Item* item : items) item->translateBy(*shift);
+  for (Item* item : items) board.searchTreeManager->insert(*item);
+  board.invalidateEdgePinNetCache();
+}
+
+struct Obstacle {
+  Box box;
+  bool front;
+  bool through;
+};
+
+bool clashes(const std::vector<Obstacle>& obstacles, const Box& body, bool front, bool through, double spacing) {
+  for (const Obstacle& o : obstacles) {
+    if (!(through || o.through || o.front == front)) continue;
+    if (body.x0 < o.box.x1 + spacing && o.box.x0 < body.x1 + spacing && body.y0 < o.box.y1 + spacing &&
+        o.box.y0 < body.y1 + spacing) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct Candidate {
+  FloatPoint at;
+  int quarter = 0;
+  double score = 0;
+};
+
+bool isConnector(const std::string& name) {
+  size_t n = 0;
+  while (n < name.size() && std::isalpha(static_cast<unsigned char>(name[n]))) n++;
+  std::string prefix = name.substr(0, n);
+  for (char& c : prefix) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return prefix == "J" || prefix == "P" || prefix == "CN" || prefix == "X" || prefix == "CON" || prefix == "USB";
+}
+
+/// Routes only the given zone nets: the other zone nets are ignored and their copper fixed (shove
+/// fixed copper can still be ripped up); everything goes back afterwards.
+int routeNets(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard>& board,
+              const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet,
+              const std::set<int>& nets);
+
+int routeOnce(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard>& board,
+              const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet) {
+  core::RoutingJob zoneJob;
+  zoneJob.name = parent.name;
+  zoneJob.shortName = parent.shortName + "/place";
+  zoneJob.board = board;
+  zoneJob.routerSettings = routerSettings;
+  zoneJob.timeoutAt = parent.timeoutAt;
+  zoneJob.state = core::RoutingJobState::RUNNING;
+  pipeline::BatchAutorouter autorouter(zoneJob);
+  autorouter.runBatchLoop();
+  return openConnections(*board, firstNewNet, board->rules->nets.maxNetNumber());
+}
+
+int routeNets(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard>& board,
+              const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet,
+              const std::set<int>& nets) {
+  const int last = board->rules->nets.maxNetNumber();
+  std::vector<rules::Net*> ignored;
+  for (int net = firstNewNet; net <= last; net++) {
+    if (nets.count(net) > 0) continue;
+    rules::Net* other = board->rules->nets.get(net);
+    if (other == nullptr || other->isIgnoredByAutorouter()) continue;
+    other->setIgnoredByAutorouter(true);
+    ignored.push_back(other);
+  }
+  std::vector<Item*> frozen;
+  auto freeze = [&](Item* item) {
+    if (item->netCount() != 1 || item->getNetNumber(0) < firstNewNet || nets.count(item->getNetNumber(0)) > 0) return;
+    if (item->getFixedState() != FixedState::UNFIXED) return;
+    item->setFixedState(FixedState::SYSTEM_FIXED);
+    frozen.push_back(item);
+  };
+  for (Trace* trace : board->getTraces()) freeze(trace);
+  for (Via* via : board->getVias()) freeze(via);
+  int open = routeOnce(parent, board, routerSettings, firstNewNet);
+  for (rules::Net* net : ignored) net->setIgnoredByAutorouter(false);
+  // Zone nets have no system fixed copper of their own, so a sweep restores them.
+  for (Trace* trace : board->getTraces()) {
+    if (trace->getFixedState() == FixedState::SYSTEM_FIXED && trace->netCount() == 1 &&
+        trace->getNetNumber(0) >= firstNewNet) {
+      trace->setFixedState(FixedState::UNFIXED);
+    }
+  }
+  for (Via* via : board->getVias()) {
+    if (via->getFixedState() == FixedState::SYSTEM_FIXED && via->netCount() == 1 && via->getNetNumber(0) >= firstNewNet) {
+      via->setFixedState(FixedState::UNFIXED);
+    }
+  }
+  return open;
+}
+
+}  // namespace
+
+ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, double x1, double y1,
+                                  const ZonePlaceOptions& options) {
+  ZonePlaceResult result;
+  auto started = std::chrono::steady_clock::now();
+  Box box{x0, y0, x1, y1};
+  RectTask rt = makeRectTask(job, box, options.ripUp);
+  ZoneTask& task = rt.task;
+  result.localConnections = static_cast<int>(task.zone.locals.size());
+  result.backbones = static_cast<int>(task.zone.stubs.size());
+  if (!rt.prepared) {
+    result.ok = true;
+    return result;
+  }
+  const double upm = rt.unitsPerMm;
+  const double spacing = options.spacingMm > 0 ? options.spacingMm * upm : 2 * rt.pitch;
+  const double step = std::max(0.05, options.stepMm) * upm;
+  const double radius = options.searchRadiusMm * upm;
+  auto routerSettings = std::make_shared<settings::RouterSettings>(task.settings->clone());
+  routerSettings->autorouter->maxPasses = std::max(1, options.passesPerPart);
+  std::shared_ptr<RoutingBoard> current = task.board;
+
+  // ---- the moveable parts of the rectangle ----
+  std::vector<PartGeometry> parts;
+  for (Component* component : current->components.getAll()) {
+    if (component->positionFixed || !component->isPlaced()) continue;
+    if (options.keepConnectors && isConnector(component->name)) continue;
+    FloatPoint location = component->getLocation()->toFloat();
+    if (!box.contains(location)) continue;
+    PartGeometry g;
+    g.componentId = component->id;
+    g.name = component->name;
+    g.origin = location;
+    g.front = component->placedOnFront();
+    bool first = true;
+    for (Item* item : componentItems(*current, component->id)) {
+      geometry::planar::IntBoxPtr b = item->boundingBox();
+      if (b != nullptr) {
+        double bx0 = b->ll->x - location.x, by0 = b->ll->y - location.y;
+        double bx1 = b->ur->x - location.x, by1 = b->ur->y - location.y;
+        if (first) {
+          g.bx0 = bx0, g.by0 = by0, g.bx1 = bx1, g.by1 = by1;
+          first = false;
+        } else {
+          g.bx0 = std::min(g.bx0, bx0), g.by0 = std::min(g.by0, by0);
+          g.bx1 = std::max(g.bx1, bx1), g.by1 = std::max(g.by1, by1);
+        }
+      }
+      auto* pin = dynamic_cast<Pin*>(item);
+      if (pin == nullptr) continue;
+      g.pinIds.push_back(pin->getId());
+      g.pinOffsets.push_back(FloatPoint(pin->getCenter()->toFloat().x - location.x,
+                                        pin->getCenter()->toFloat().y - location.y));
+      int net = pin->netCount() > 0 ? pin->getNetNumber(0) : 0;
+      g.pinNets.push_back(net >= task.firstNewNet ? net : 0);
+      if (net >= task.firstNewNet) g.signalPins++;
+      core::library::Padstack* padstack = pin->getPadstack();
+      if (padstack != nullptr && padstack->fromLayer() != padstack->toLayer()) g.through = true;
+    }
+    if (g.pinIds.empty() || first) continue;
+    parts.push_back(std::move(g));
+  }
+  if (parts.empty()) {
+    result.ok = true;
+    return result;
+  }
+
+  // ---- lift them: far from the board, nets of their pins taken away ----
+  const geometry::planar::IntBox& boardBox = *current->getBoundingBox();
+  FloatPoint park(boardBox.ur->x + 100 * upm, boardBox.ur->y + 100 * upm);
+  for (const PartGeometry& g : parts) {
+    moveComponent(*current, g.componentId, park, 0);
+    for (int id : g.pinIds) {
+      Item* pin = current->getItem(id);
+      if (pin != nullptr) pin->assignNetNumbers({});
+    }
+  }
+
+  // ---- fixed obstacles and fixed ends inside the rectangle ----
+  std::vector<Obstacle> obstacles;
+  std::map<int, std::vector<FloatPoint>> ends;  // zone net -> placed pins and stub vias
+  std::set<int> liftedComponents;
+  for (const PartGeometry& g : parts) liftedComponents.insert(g.componentId);
+  for (Component* component : current->components.getAll()) {
+    if (liftedComponents.count(component->id) > 0 || !component->isPlaced()) continue;
+    bool any = false;
+    Box body{0, 0, 0, 0};
+    bool through = false;
+    for (Item* item : componentItems(*current, component->id)) {
+      geometry::planar::IntBoxPtr b = item->boundingBox();
+      if (b == nullptr) continue;
+      Box ib{static_cast<double>(b->ll->x), static_cast<double>(b->ll->y), static_cast<double>(b->ur->x),
+             static_cast<double>(b->ur->y)};
+      if (!ib.overlaps(Box{box.x0 - spacing, box.y0 - spacing, box.x1 + spacing, box.y1 + spacing})) continue;
+      body = any ? Box{std::min(body.x0, ib.x0), std::min(body.y0, ib.y0), std::max(body.x1, ib.x1),
+                       std::max(body.y1, ib.y1)}
+                 : ib;
+      any = true;
+      if (auto* pin = dynamic_cast<Pin*>(item)) {
+        core::library::Padstack* padstack = pin->getPadstack();
+        if (padstack != nullptr && padstack->fromLayer() != padstack->toLayer()) through = true;
+        if (pin->netCount() > 0 && pin->getNetNumber(0) >= task.firstNewNet) {
+          ends[pin->getNetNumber(0)].push_back(pin->getCenter()->toFloat());
+        }
+      }
+    }
+    if (any) obstacles.push_back(Obstacle{body, component->placedOnFront(), through});
+  }
+  for (int id : task.stubIds) {
+    Item* via = current->getItem(id);
+    if (via == nullptr || via->netCount() == 0) continue;
+    geometry::planar::IntBoxPtr b = via->boundingBox();
+    obstacles.push_back(Obstacle{Box{static_cast<double>(b->ll->x), static_cast<double>(b->ll->y),
+                                     static_cast<double>(b->ur->x), static_cast<double>(b->ur->y)},
+                                 true, true});
+    ends[via->getNetNumber(0)].push_back(dynamic_cast<Via*>(via)->getCenter()->toFloat());
+  }
+
+  auto pinScore = [&](const PartGeometry& g, const FloatPoint& at, int quarter, int& connected) {
+    double score = 0;
+    connected = 0;
+    for (size_t k = 0; k < g.pinIds.size(); k++) {
+      auto it = ends.find(g.pinNets[k]);
+      if (g.pinNets[k] == 0 || it == ends.end() || it->second.empty()) continue;
+      FloatPoint p = turn(g.pinOffsets[k], quarter);
+      p = FloatPoint(at.x + p.x, at.y + p.y);
+      double best = std::numeric_limits<double>::max();
+      for (const FloatPoint& e : it->second) best = std::min(best, std::fabs(e.x - p.x) + std::fabs(e.y - p.y));
+      score += best;
+      connected++;
+    }
+    return score;
+  };
+  auto deadlinePassed = [&]() {
+    return job.timeoutAt.has_value() && std::chrono::steady_clock::now() >= *job.timeoutAt;
+  };
+
+  // Places part g at a pose on board b: back on the board, its pins get their nets again.
+  auto putDown = [&](RoutingBoard& b, const PartGeometry& g, const Candidate& c) {
+    moveComponent(b, g.componentId, c.at, c.quarter);
+    for (size_t k = 0; k < g.pinIds.size(); k++) {
+      Item* pin = b.getItem(g.pinIds[k]);
+      if (pin != nullptr && g.pinNets[k] != 0) pin->assignNetNumbers({g.pinNets[k]});
+    }
+  };
+  auto settle = [&](const PartGeometry& g, const Candidate& c) {
+    Box body = turnedBox(g, c.at, c.quarter);
+    obstacles.push_back(Obstacle{body, g.front, g.through});
+    for (size_t k = 0; k < g.pinIds.size(); k++) {
+      if (g.pinNets[k] == 0) continue;
+      FloatPoint p = turn(g.pinOffsets[k], c.quarter);
+      ends[g.pinNets[k]].push_back(FloatPoint(c.at.x + p.x, c.at.y + p.y));
+    }
+  };
+
+  std::vector<bool> placed(parts.size(), false);
+  int open = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
+  int order = 0;
+
+  // ---- the anchor: most signal pins, at its place, turned towards its fixed ends ----
+  size_t anchor = 0;
+  for (size_t i = 1; i < parts.size(); i++) {
+    if (parts[i].signalPins > parts[anchor].signalPins) anchor = i;
+  }
+  for (size_t step0 = 0; step0 < parts.size(); step0++) {
+    size_t i = anchor;
+    if (step0 > 0) {
+      // Next: the unplaced part with most pins on nets that already have a placed end.
+      int bestShared = -1;
+      i = parts.size();
+      for (size_t k = 0; k < parts.size(); k++) {
+        if (placed[k]) continue;
+        int shared = 0;
+        for (int net : parts[k].pinNets) {
+          auto it = ends.find(net);
+          if (net != 0 && it != ends.end() && !it->second.empty()) shared++;
+        }
+        if (shared > bestShared || (shared == bestShared && parts[k].signalPins > parts[i].signalPins)) {
+          bestShared = shared;
+          i = k;
+        }
+      }
+    }
+    const PartGeometry& g = parts[i];
+    // Candidates: the anchor only turns; the others take the free spots nearest their ends.
+    std::vector<Candidate> candidates;
+    if (step0 == 0) {
+      for (int q = 0; q < 4; q++) {
+        int connected = 0;
+        double score = pinScore(g, g.origin, q, connected);
+        candidates.push_back(Candidate{g.origin, q, score + (q == 0 ? 0 : 1e-6)});
+      }
+      std::sort(candidates.begin(), candidates.end(),
+                [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
+      candidates.resize(1);
+    } else {
+      // Target: the mean of the placed ends of its nets, else its original place.
+      double tx = 0, ty = 0;
+      int n = 0;
+      for (int net : g.pinNets) {
+        auto it = ends.find(net);
+        if (net == 0 || it == ends.end()) continue;
+        for (const FloatPoint& e : it->second) tx += e.x, ty += e.y, n++;
+      }
+      FloatPoint target = n > 0 ? FloatPoint(tx / n, ty / n) : g.origin;
+      std::vector<Candidate> all;
+      for (double dy = -radius; dy <= radius; dy += step) {
+        for (double dx = -radius; dx <= radius; dx += step) {
+          FloatPoint at(target.x + dx, target.y + dy);
+          for (int q = 0; q < 4; q++) {
+            Box body = turnedBox(g, at, q);
+            if (body.x0 < box.x0 || body.y0 < box.y0 || body.x1 > box.x1 || body.y1 > box.y1) continue;
+            if (clashes(obstacles, body, g.front, g.through, spacing)) continue;
+            int connected = 0;
+            double score = pinScore(g, at, q, connected);
+            if (connected == 0) score = std::fabs(at.x - g.origin.x) + std::fabs(at.y - g.origin.y);
+            all.push_back(Candidate{at, q, score});
+          }
+        }
+      }
+      std::sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
+      // Distinct candidates: another turn, or at least a body width apart.
+      double apart = std::max(step, 0.5 * std::min(g.bx1 - g.bx0, g.by1 - g.by0));
+      for (const Candidate& c : all) {
+        bool near = false;
+        for (const Candidate& o : candidates) {
+          if (o.quarter == c.quarter && std::fabs(o.at.x - c.at.x) + std::fabs(o.at.y - c.at.y) < apart) near = true;
+        }
+        if (!near) candidates.push_back(c);
+        if (static_cast<int>(candidates.size()) >= std::max(1, options.candidates)) break;
+      }
+      if (candidates.empty()) {
+        // No free spot: its original pose (the routing judges it).
+        candidates.push_back(Candidate{g.origin, 0, 0});
+      }
+    }
+
+    ZonePlacedPart out;
+    out.name = g.name;
+    out.order = ++order;
+    if (deadlinePassed()) {
+      putDown(*current, g, candidates.front());
+      settle(g, candidates.front());
+      out.routed = false;
+      out.turnedBy = 90 * candidates.front().quarter;
+      placed[i] = true;
+      result.parts.push_back(out);
+      continue;
+    }
+    std::shared_ptr<RoutingBoard> best;
+    int bestOpen = std::numeric_limits<int>::max();
+    size_t bestIndex = 0;
+    for (size_t c = 0; c < candidates.size(); c++) {
+      std::shared_ptr<RoutingBoard> trial = candidates.size() == 1 ? current : current->deepCopy();
+      putDown(*trial, g, candidates[c]);
+      std::set<int> partNets;
+      for (int net : g.pinNets) {
+        if (net != 0) partNets.insert(net);
+      }
+      int trialOpen = options.focused ? routeNets(job, trial, routerSettings, task.firstNewNet, partNets)
+                                      : routeOnce(job, trial, routerSettings, task.firstNewNet);
+      result.routerRuns++;
+      out.tries++;
+      if (trialOpen < bestOpen) {
+        bestOpen = trialOpen;
+        best = trial;
+        bestIndex = c;
+      }
+      if (trialOpen <= open || deadlinePassed()) break;  // nothing new left open
+    }
+    current = best;
+    open = bestOpen;
+    settle(g, candidates[bestIndex]);
+    out.turnedBy = 90 * candidates[bestIndex].quarter;
+    out.openAfter = open;
+    placed[i] = true;
+    if (step0 == 0) result.anchor = g.name;
+    result.parts.push_back(out);
+  }
+
+  // ---- a last full routing of everything still open ----
+  result.finalOpenBefore = open;
+  if (open > 0 && !deadlinePassed()) {
+    auto finalSettings = std::make_shared<settings::RouterSettings>(task.settings->clone());
+    if (options.finalPasses > 0) finalSettings->autorouter->maxPasses = options.finalPasses;
+    routeOnce(job, current, finalSettings, task.firstNewNet);
+    result.routerRuns++;
+  }
+
+  // ---- result: the poses, and a self check of the pins ----
+  task.board = current;
+  current->finishAutoroute();
+  result.unroutedAfter = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
+  countRouting(task, upm, result.traces, result.vias, result.traceLengthMm);
+  for (ZonePlacedPart& out : result.parts) {
+    Component* component = current->components.get(out.name);
+    if (component == nullptr) continue;
+    FloatPoint location = component->getLocation()->toFloat();
+    out.x = location.x;
+    out.y = location.y;
+    out.rotation = component->getRotationInDegree();
+    out.front = component->placedOnFront();
+  }
+  for (const PartGeometry& g : parts) {
+    Component* component = current->components.get(g.componentId);
+    FloatPoint location = component->getLocation()->toFloat();
+    int quarter = 0;
+    for (const ZonePlacedPart& out : result.parts) {
+      if (out.name == g.name) quarter = out.turnedBy / 90;
+    }
+    for (size_t k = 0; k < g.pinIds.size(); k++) {
+      auto* pin = dynamic_cast<Pin*>(current->getItem(g.pinIds[k]));
+      if (pin == nullptr) continue;
+      FloatPoint expected = turn(g.pinOffsets[k], quarter);
+      FloatPoint actual = pin->getCenter()->toFloat();
+      if (std::fabs(actual.x - location.x - expected.x) + std::fabs(actual.y - location.y - expected.y) > 2) {
+        result.poseMismatches++;
+      }
+    }
+  }
+  // ---- back onto the whole board: the new poses and the routing (stub vias stay out) ----
+  RoutingBoard& parent = *job.board;
+  for (const PartGeometry& g : parts) {
+    Component* placedComponent = current->components.get(g.componentId);
+    Component* original = parent.components.get(g.componentId);
+    if (placedComponent == nullptr || original == nullptr) continue;
+    int quarter = 0;
+    for (const ZonePlacedPart& out : result.parts) {
+      if (out.name == g.name) quarter = out.turnedBy / 90;
+    }
+    moveComponent(parent, g.componentId, placedComponent->getLocation()->toFloat(), quarter);
+  }
+  std::vector<Item*> created;
+  for (Item* item : current->getItems()) {
+    if (item->getId() <= task.maxIdBefore || item->netCount() != 1) continue;
+    if (item->getNetNumber(0) < task.firstNewNet) continue;
+    if (task.stubIds.count(item->getId()) > 0) continue;
+    if (dynamic_cast<Trace*>(item) == nullptr && dynamic_cast<Via*>(item) == nullptr) continue;
+    created.push_back(item);
+  }
+  std::sort(created.begin(), created.end(), [](Item* a, Item* b) { return a->getId() < b->getId(); });
+  for (Item* item : created) {
+    int originalNet = task.originalNet[item->getNetNumber(0)];
+    if (auto* trace = dynamic_cast<board::model::trace::PolylineTrace*>(item)) {
+      parent.insertTraceWithoutCleaning(trace->polyline(), trace->getLayer(), trace->getHalfWidth(), {originalNet},
+                                        trace->clearanceClassIndex(), FixedState::UNFIXED);
+      result.mergedTraces++;
+    } else if (auto* via = dynamic_cast<Via*>(item)) {
+      parent.insertVia(via->getPadstack(), via->getCenter(), {originalNet}, via->clearanceClassIndex(),
+                       FixedState::UNFIXED, via->attachAllowed);
+      result.mergedVias++;
+    }
+  }
+  result.ok = true;
+  result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   return result;
 }
 

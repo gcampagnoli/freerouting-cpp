@@ -161,6 +161,7 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 | `get_board_zones` | C++ only: the zones of the zoned router, without routing. |
 | `extract_zone_model`, `check_zone_placement` | C++ only: one zone to the CadMust-Neo placer and back (see below). |
 | `route_zone_placement` | C++ only: routes a placed zone to measure how routable the placement is (see below). |
+| `place_route_zone` | C++ only: places a zone part by part, routing after each part (see below). |
 
 `get_board_zones` takes `filePath`, `fileContent` or `jobId`, and optionally `persistence`,
 `minConnections` (defaults: the job's `zoned_persistence` / `zoned_min_connections`, else 0.2 /
@@ -239,6 +240,13 @@ inline.
   only the C++ CadMust-Neo reads. Its rotation moves stay within the set. A footprint that starts
   outside its set gets a warning.
 
+- **Escape room:** `routingHalo` (default 0) gives each footprint a ring of free space, so the
+  placer does not pack parts so tight that the tracks and vias have no room. The ring is
+  `routingHalo` × (track width + clearance) × the signal pads of the footprint's busiest side ÷ the
+  signal layers. The rules are the board's defaults. Each pad counts for the side of the body
+  nearest to it. The ring is written as the footprint's CadMust `clearance`, on its own side for SMD
+  parts. The rules also go into the model as `routing`.
+
 Run `optimize_placement` of CadMust-Neo on the model. With the C++ CadMust-Neo,
 `crossing_weight_mm` (for example 3) adds a cost per crossing between the connection trees of two
 nets. The trees are the minimum spanning trees of the pads, edge pads included. On cm4 zone 7,
@@ -277,6 +285,50 @@ Options:
 For each run it reports open connections before and after, completion, traces, vias, trace length
 and times. `comparison` gives the placed run minus the original. `status` is `OK` only when nothing
 is left unrouted. With the model unchanged, both runs give the same result.
+`open` lists the connections left open (at most 200): net, the two ends (`REF-pin`, `stub`, `via`
+or `trace`), their KiCad coordinates in mm, and the airline length.
+
+**`place_route_zone`** builds a zone placement piece by piece and routes it as it goes. It works on
+the same rectangle as `extract_zone_model` (`zoneId`, `fill`):
+
+1. The moveable parts of the rectangle are lifted off the board, and their pins lose their nets.
+   Connectors (references J, P, CN, X, CON, USB) stay where they are unless `keepConnectors` is
+   false.
+2. The part with the most signal pins (the anchor) stays at its place. It is turned by 0, 90, 180
+   or 270 degrees, whichever brings its pins nearest the fixed ends of their nets: stub vias on the
+   border and pins of fixed parts.
+3. The next part is the one with the most pins on nets that already have a placed end. Its
+   candidate poses lie on a grid (`stepMm`, default 0.5) within `searchRadiusMm` (default 15) of
+   the mean of those ends, in four turns. A pose is dropped when the body leaves the rectangle or
+   comes nearer than `spacingMm` (default 2 x (track width + clearance)) to another body on the same
+   side or a through-hole one. The poses with the shortest Manhattan distance from the pins to their
+   ends come first.
+4. The part goes to the first pose and its nets are routed (`passesPerPart` autorouter passes,
+   default 3). The copper of the other nets stays fixed meanwhile; `focused` false routes the whole
+   zone instead, which is several times slower. If that leaves more connections open than before
+   the part, the next of `candidates` (default 3) poses is tried, and the best routing is kept.
+5. A last routing of the whole zone (`finalPasses`, default the job's) takes what is still open.
+6. Once `timeoutSeconds` (default 600) has passed, the remaining parts are placed without routing.
+
+The result gives the anchor, the order and pose of each part (KiCad mm and degrees), its tries and
+the open connections after it, plus the final routing. `outputPath` writes the placed zone model,
+which `route_zone_placement` can route again from scratch. `outputSesPath` writes a Specctra session
+of the whole board, with the parts at their new places and the zone wiring as the placer routed it.
+Before it routes, the tool removes the wiring of the zone's nets from the whole board, so the
+session does not have it, including outside the zone. Stub vias are left out.
+
+Results on four zones of one board, in connections left open (zone routing of the designer's
+placement / placer / the placer's placement routed again from scratch):
+
+| Zone | Connections | Original | Placer | From scratch | Placer time |
+|---|---|---|---|---|---|
+| 7 | 112 | 4 | 2 | 4 | 14 min |
+| 19 | 116 | 2 | 3 | 6 | 19 min |
+| 10 | 126 | 20 | 2 | 15 | 12 min |
+| 4 | 158 | 8 | 15 | 22 | 39 min |
+
+The incremental routing finds more than a routing from scratch, so keep the session when the
+placement is used.
 
 Logs: the lines of a job's own thread go to that job; lines of worker threads (zoned routing,
 optimizer) go to every job running at that time.

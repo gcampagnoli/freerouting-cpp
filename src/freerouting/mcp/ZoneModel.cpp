@@ -250,7 +250,7 @@ std::vector<Rect> mergeRects(std::vector<Rect> rects, double gap) {
 
 Json footprintJson(const std::string& reference, int index, double x, double y, double angle, const Rect& local,
                    bool locked, bool front, const std::vector<PadInfo>& pads, const std::vector<Rect>& thRects,
-                   bool overhangOk) {
+                   bool overhangOk, double clearance = 0) {
   Json padList = Json::array();
   std::vector<long long> netCodes;
   for (const PadInfo& pad : pads) {
@@ -287,8 +287,9 @@ Json footprintJson(const std::string& reference, int index, double x, double y, 
                        {"is_front", front},
                        {"th_rects", th},
                        {"edge_lock", Json()},
-                       {"clearance", 0},
-                       {"clearance_side", Json()},
+                       {"clearance", nm(clearance)},
+                       // A ring of an SMD part only keeps parts of its own side away.
+                       {"clearance_side", clearance > 0 && thRects.empty() ? Json(front) : Json()},
                        {"keepout_rects", Json::array()},
                        {"drawing_rect", Json()},
                        {"drawing_rects", Json()},
@@ -346,10 +347,43 @@ Rect modelBox(const Json& fp) {
 }  // namespace
 
 Json buildZoneModel(RoutingBoard& board, const autoroute::zoned::ZoneDetail& zone, int zoneId, double fill,
-                    Json& summary) {
+                    double routingHalo, Json& summary) {
   if (!(fill > 0 && fill <= 1)) throw std::runtime_error("fill must be in (0, 1]");
+  if (routingHalo < 0) throw std::runtime_error("routingHalo must be at least 0");
   const Frame f{board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM)};
   std::map<int, FootprintInfo> footprints = footprintsOf(board, f);
+
+  // Routing rules: the default trace width and clearance, the signal layers.
+  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
+  const double trackWidth = 2.0 * board.rules->getDefaultTraceHalfWidth(0) / f.unitsPerMm * kNmPerMm;
+  const double trackClearance =
+      board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false) / f.unitsPerMm * kNmPerMm;
+  const double pitch = trackWidth + trackClearance;
+  int signalLayers = 0;
+  for (const auto& layer : board.layerStructure->layers) signalLayers += layer.isSignal ? 1 : 0;
+  signalLayers = std::max(1, signalLayers);
+  // Pins per net, for the signal pads (a net reaching another pin, not a plane).
+  std::map<int, int> pinsOfNet;
+  for (Item* item : board.getItems()) {
+    if (dynamic_cast<Pin*>(item) == nullptr) continue;
+    for (int k = 0; k < item->netCount(); k++) pinsOfNet[item->getNetNumber(k)]++;
+  }
+  // Escape halo of a footprint: routingHalo x pitch x the signal pads of its busiest side (each pad
+  // counts for the side of its body nearest to it) / the signal layers.
+  auto haloOf = [&](const FootprintInfo& info) {
+    if (routingHalo <= 0 || info.local.empty()) return 0.0;
+    int count[4] = {0, 0, 0, 0};
+    for (const PadInfo& pad : info.pads) {
+      const rules::Net* net = board.rules->nets.get(pad.net);
+      if (pad.net <= 0 || net == nullptr || net->containsPlane() || pinsOfNet[pad.net] < 2) continue;
+      double px = pad.rect.empty() ? pad.offset.x : (pad.rect.x1 + pad.rect.x2) / 2;
+      double py = pad.rect.empty() ? pad.offset.y : (pad.rect.y1 + pad.rect.y2) / 2;
+      double d[4] = {px - info.local.x1, info.local.x2 - px, py - info.local.y1, info.local.y2 - py};
+      count[std::min_element(d, d + 4) - d]++;
+    }
+    int busiest = *std::max_element(count, count + 4);
+    return routingHalo * pitch * busiest / signalLayers;
+  };
 
   // The zone rectangle in KiCad nm.
   Rect zoneRect;
@@ -391,10 +425,15 @@ Json buildZoneModel(RoutingBoard& board, const autoroute::zoned::ZoneDetail& zon
   int index = 0;
   int locked = 0;
   std::set<int> memberIds;
+  double haloMax = 0;
+  double haloSum = 0;
   for (const FootprintInfo* info : members) {
     memberIds.insert(info->component->id);
+    double halo = haloOf(*info);
+    haloMax = std::max(haloMax, halo);
+    haloSum += halo;
     fpList.push(footprintJson(info->component->name, index, info->x, info->y, info->angle, info->local, info->locked,
-                              info->front, info->pads, mergeRects(info->thRects, 2.0 * kNmPerMm), false));
+                              info->front, info->pads, mergeRects(info->thRects, 2.0 * kNmPerMm), false, halo));
     for (size_t p = 0; p < info->pads.size(); p++) {
       if (info->pads[p].net > 0) padRefs[info->pads[p].net].emplace_back(index, static_cast<int>(p));
     }
@@ -469,6 +508,13 @@ Json buildZoneModel(RoutingBoard& board, const autoroute::zoned::ZoneDetail& zon
                              {"soft_groups", Json()},
                              {"zone_prefs", Json()},
                              {"outline_hole_count", 0}});
+  if (routingHalo > 0) {
+    model.set("routing", Json::object({{"track_width_nm", nm(trackWidth)},
+                                       {"clearance_nm", nm(trackClearance)},
+                                       {"pitch_nm", nm(pitch)},
+                                       {"signal_layers", signalLayers},
+                                       {"halo_scale", routingHalo}}));
+  }
 
   double outlineArea = outline.width() * outline.height();
   summary = Json::object({{"zone", zoneId},
@@ -484,6 +530,13 @@ Json buildZoneModel(RoutingBoard& board, const autoroute::zoned::ZoneDetail& zon
                           {"outline", rectMm(outline)},
                           {"componentAreaMm2", componentArea / (kNmPerMm * kNmPerMm)},
                           {"fill", outlineArea > 0 ? componentArea / outlineArea : 0.0}});
+  if (routingHalo > 0) {
+    summary.set("routingHalo", Json::object({{"scale", routingHalo},
+                                             {"pitchMm", pitch / kNmPerMm},
+                                             {"signalLayers", signalLayers},
+                                             {"maxMm", haloMax / kNmPerMm},
+                                             {"meanMm", members.empty() ? 0.0 : haloSum / members.size() / kNmPerMm}}));
+  }
   return model;
 }
 
