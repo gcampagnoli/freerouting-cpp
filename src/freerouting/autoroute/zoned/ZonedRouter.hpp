@@ -58,6 +58,27 @@ struct ZoneSearchSummary {
 ZoneSearchSummary findZones(board::facade::RoutingBoard& board, double persistence = 0.2, int minConnections = 16,
                             bool includeNets = false);
 
+/// A connection leaving a zone: the end inside and the remote end outside (board units).
+struct ZoneRemoteEnd {
+  int net = 0;
+  int insideItemId = 0;
+  int outsideItemId = 0;
+  double insideX = 0, insideY = 0;
+  double outsideX = 0, outsideY = 0;
+};
+
+/// One zone of findZones in board units, with the item ids of its local connections and the
+/// remote ends of its backbones.
+struct ZoneDetail {
+  bool found = false;
+  int zoneCount = 0;
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // rectangle
+  std::vector<int> localItemIds;          // both ends of the local connections
+  std::vector<ZoneRemoteEnd> remoteEnds;  // one per backbone
+};
+
+ZoneDetail findZoneDetail(board::facade::RoutingBoard& board, double persistence, int minConnections, int zoneId);
+
 class ZonedRouter {
  public:
   explicit ZonedRouter(core::RoutingJob& job);

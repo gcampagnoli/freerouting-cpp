@@ -1,4 +1,5 @@
 #include "freerouting/mcp/McpServer.hpp"
+#include "freerouting/mcp/ZoneModel.hpp"
 
 #include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
 #include "freerouting/autoroute/zoned/ZonedRouter.hpp"
@@ -529,6 +530,55 @@ Json toolList() {
                           {"unzonedConnections", prop("integer", "In no zone.")},
                           {"zones", Json::object({{"type", "array"}, {"items", zoneItem}})}},
                          {"zones"})));
+  tools.push(tool(
+      "extract_zone_model",
+      "C++ only. One zone of get_board_zones as a cadmust-model/1 board model for the CadMust-Neo placer "
+      "(optimize_placement), in KiCad coordinates (nm, y down). The members are the components whose origin "
+      "lies in the zone rectangle. The outline grows about the zone until the footprints fill at most `fill` "
+      "of it, so the placer can move them. Every remote end of a connection leaving the zone becomes a locked "
+      "one-pad footprint FR_EDGE_<n> with its net, on the outline where the ray from the zone centre to the "
+      "remote end leaves it. Plane nets are excluded. Give the same persistence and minConnections as "
+      "get_board_zones.",
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+              {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+              {"jobId", prop("string", "Use the input and settings of this job instead.")},
+              {"zoneId", prop("integer", "Zone id from get_board_zones (1-based).")},
+              {"persistence", prop("number", "As in get_board_zones (default zoned_persistence or 0.2).")},
+              {"minConnections", prop("integer", "As in get_board_zones (default zoned_min_connections or 16).")},
+              {"fill", prop("number", "Largest share of the outline the footprints may cover, 0..1 (default 0.5).")},
+              {"outputPath", prop("string", "Write the model here; without it the model is returned inline.")}},
+             {"zoneId"}),
+      schema({{"zone", prop("integer", "Zone id.")},
+              {"footprints", prop("integer", "Components of the zone.")},
+              {"moveable", prop("integer", "Not position fixed.")},
+              {"edgePads", prop("integer", "FR_EDGE_ footprints for the remote ends.")},
+              {"outline", prop("object", "Outline of the model, mm (KiCad coordinates).")},
+              {"zoneRect", prop("object", "Zone rectangle, mm (KiCad coordinates).")},
+              {"fill", prop("number", "Share of the outline the footprints cover.")},
+              {"outputPath", prop("string", "Where the model was written.")},
+              {"model", prop("object", "The model, when outputPath is not given.")}})));
+  tools.push(tool(
+      "check_zone_placement",
+      "C++ only. A zone model placed by CadMust-Neo (optimize_placement output) back against the design: the "
+      "new placement of every component (KiCad mm, angle, side), the area they really take (cropped to the "
+      "footprints), how far it grows past the area the same footprints took before and past the board "
+      "outline (per side, mm), and the components outside the zone it collides with. Changes nothing: the "
+      "coordinator decides whether to move neighbours or enlarge the board.",
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design (the original).")},
+              {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+              {"jobId", prop("string", "Use the input of this job instead.")},
+              {"modelPath", prop("string", "Path of the optimized cadmust-model/1 file.")},
+              {"model", prop("object", "The optimized model inline (instead of modelPath).")}}),
+      schema({{"placements", Json::object({{"type", "array"}, {"items", Json::object({{"type", "object"}})},
+                                          {"description", "reference, xMm, yMm, angleDeg, side, moved, ..."}})},
+              {"croppedArea", prop("object", "Area of the placed footprints, mm.")},
+              {"originalArea", prop("object", "Area the same footprints took before, mm.")},
+              {"fitsOriginalArea", prop("boolean", "The cropped area lies in the original one.")},
+              {"areaGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the original area.")},
+              {"collisions", Json::object({{"type", "array"}, {"items", Json::object({{"type", "object"}})},
+                                          {"description", "Footprint boxes overlapping components outside the zone."}})},
+              {"fitsBoard", prop("boolean", "The cropped area lies in the board outline.")},
+              {"boardGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the board outline.")}})));
   return tools;
 }
 
@@ -865,6 +915,78 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     if (ses.empty()) throw std::runtime_error("job " + job->id + " has no output yet (state " + state + ")");
     writeFile(path, ses);
     return Json::object({{"message", "Saved the routed session (" + std::to_string(ses.size()) + " bytes) to '" + path + "'."}});
+  }
+  auto loadDesign = [&](core::RoutingJob& routingJob, std::string& designName) {
+    std::string bytes;
+    designName = "design.dsn";
+    std::vector<std::string> settingsArgs;
+    if (std::string jobId = argString(args, "jobId"); !jobId.empty()) {
+      std::shared_ptr<McpJob> job = findJob(jobId);
+      if (job == nullptr) throw std::runtime_error("unknown jobId");
+      std::lock_guard<std::mutex> lock(job->mutex);
+      bytes = job->inputBytes;
+      designName = job->inputName;
+      settingsArgs = job->settingsArgs;
+    } else if (arg(args, "fileContent").isString()) {
+      bytes = arg(args, "fileContent").asString();
+    } else if (std::string path = argString(args, "filePath"); !path.empty()) {
+      bytes = readFile(path);
+      designName = std::filesystem::path(path).filename().string();
+    }
+    if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
+    routingJob.name = designName;
+    routingJob.shortName = std::filesystem::path(designName).stem().string();
+    std::string error;
+    if (!core::prepareDsnJob(routingJob, bytes, designName, settingsArgs, error)) {
+      throw std::runtime_error("cannot read the design: " + error);
+    }
+  };
+  if (name == "extract_zone_model") {
+    core::RoutingJob routingJob;
+    std::string designName;
+    loadDesign(routingJob, designName);
+    const settings::AutorouterSettings& autorouter = *routingJob.routerSettings->autorouter;
+    double persistence = arg(args, "persistence").isNumber() ? arg(args, "persistence").asNumber()
+                                                             : autorouter.zonedPersistence.value_or(0.2);
+    int minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
+                                                                : autorouter.zonedMinConnections.value_or(16);
+    if (!arg(args, "zoneId").isNumber()) throw std::runtime_error("zoneId is required");
+    int zoneId = static_cast<int>(arg(args, "zoneId").asNumber());
+    double fill = arg(args, "fill").isNumber() ? arg(args, "fill").asNumber() : 0.5;
+    autoroute::zoned::ZoneDetail zone =
+        autoroute::zoned::findZoneDetail(*routingJob.board, persistence, minConnections, zoneId);
+    if (!zone.found) {
+      throw std::runtime_error("no zone " + std::to_string(zoneId) + " (the design has " +
+                               std::to_string(zone.zoneCount) + " zones with these parameters)");
+    }
+    Json summary;
+    Json model = buildZoneModel(*routingJob.board, zone, zoneId, fill, summary);
+    summary.set("design", designName);
+    summary.set("persistence", persistence);
+    summary.set("minConnections", minConnections);
+    if (std::string out = argString(args, "outputPath"); !out.empty()) {
+      writeFile(out, model.dump());
+      summary.set("outputPath", out);
+    } else {
+      summary.set("model", model);
+    }
+    return summary;
+  }
+  if (name == "check_zone_placement") {
+    core::RoutingJob routingJob;
+    std::string designName;
+    loadDesign(routingJob, designName);
+    Json model;
+    if (std::string path = argString(args, "modelPath"); !path.empty()) {
+      model = Json::parse(readFile(path));
+    } else if (arg(args, "model").isObject()) {
+      model = arg(args, "model");
+    } else {
+      throw std::runtime_error("modelPath or model is required");
+    }
+    Json result = checkZonePlacement(*routingJob.board, model);
+    result.set("design", designName);
+    return result;
   }
   if (name == "get_board_zones") {
     std::string bytes;

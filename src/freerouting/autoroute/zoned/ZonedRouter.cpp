@@ -844,4 +844,42 @@ ZoneSearchSummary findZones(board::facade::RoutingBoard& board, double persisten
   return summary;
 }
 
+ZoneDetail findZoneDetail(board::facade::RoutingBoard& board, double persistence, int minConnections, int zoneId) {
+  const double unitsPerMm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  const int defaultClass = board.rules->clearanceMatrix.getClassCount() > 1 ? 1 : 0;
+  const double pitch = 2.0 * board.rules->getDefaultTraceHalfWidth(0) +
+                       board.rules->clearanceMatrix.getValue(defaultClass, defaultClass, 0, false);
+  const double sigma = pitch > 0 ? pitch : 0.25 * unitsPerMm;
+  ZoneSearch search = searchZones(board, sigma, unitsPerMm, persistence, minConnections);
+  ZoneDetail detail;
+  detail.zoneCount = static_cast<int>(search.zones.size());
+  if (zoneId < 1 || zoneId > detail.zoneCount) return detail;
+  const Zone& zone = search.zones[static_cast<size_t>(zoneId - 1)];
+  detail.found = true;
+  detail.x0 = zone.box.x0;
+  detail.y0 = zone.box.y0;
+  detail.x1 = zone.box.x1;
+  detail.y1 = zone.box.y1;
+  for (int i : zone.locals) {
+    const Connection& c = search.connections[static_cast<size_t>(i)];
+    detail.localItemIds.push_back(c.fromId);
+    detail.localItemIds.push_back(c.toId);
+  }
+  for (const Stub& stub : zone.stubs) {
+    const Connection& c = search.connections[static_cast<size_t>(stub.connection)];
+    ZoneRemoteEnd end;
+    end.net = c.net;
+    end.insideItemId = stub.insideIsFrom ? c.fromId : c.toId;
+    end.outsideItemId = stub.insideIsFrom ? c.toId : c.fromId;
+    const FloatPoint& inside = stub.insideIsFrom ? c.a : c.b;
+    const FloatPoint& outside = stub.insideIsFrom ? c.b : c.a;
+    end.insideX = inside.x;
+    end.insideY = inside.y;
+    end.outsideX = outside.x;
+    end.outsideY = outside.y;
+    detail.remoteEnds.push_back(end);
+  }
+  return detail;
+}
+
 }  // namespace freerouting::autoroute::zoned

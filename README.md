@@ -159,6 +159,7 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 | `get_job_logs`, `get_session_logs` | Log entries; C++ only: `level` (lowest level, default INFO) and `limit` (last n). |
 | `get_system_status`, `get_system_environment`, `encode_base64`, `decode_base64` | Utilities. |
 | `get_board_zones` | C++ only: the zones of the zoned router, without routing. |
+| `extract_zone_model`, `check_zone_placement` | C++ only: one zone to the CadMust-Neo placer and back (see below). |
 
 `get_board_zones` takes `filePath`, `fileContent` or `jobId`, and optionally `persistence`,
 `minConnections` (defaults: the job's `zoned_persistence` / `zoned_min_connections`, else 0.2 /
@@ -170,6 +171,46 @@ routing log, each with:
 - `localConnections` and `backbones`;
 - the airline length;
 - the number of nets, and with `includeNets` their names.
+
+### Zone placement with CadMust-Neo
+
+Two C++-only tools hand one zone to the
+[CadMust-Neo](https://github.com/gcampagnoli/cadMust-neo-cpp) placer and check the result. Both work
+in KiCad coordinates: nanometres in the model and mm in the results, with y pointing down. The DSN y
+is negated. On the back side the KiCad orientation is the DSN rotation + 180°, as in KiCad's Specctra
+import.
+
+| Tool | What it does |
+|---|---|
+| `extract_zone_model` | Writes a zone as a `cadmust-model/1` model. |
+| `check_zone_placement` | Compares the placed model with the design. Changes nothing. |
+
+**`extract_zone_model`** takes `zoneId`, the same `persistence` and `minConnections` as
+`get_board_zones`, `fill` (default 0.5) and `outputPath`. Without `outputPath` it returns the model
+inline.
+
+- **Members:** the components whose origin lies in the zone rectangle. Each body is its closed image
+  outline (the courtyard) plus its pads.
+- **Outline:** the zone rectangle, grown about its centre until the footprints cover at most `fill`
+  of it, so the placer can move them and not only swap or turn them.
+- **Edge pads:** every remote end of a connection leaving the zone becomes a locked one-pad
+  footprint `FR_EDGE_<n>` with its net. It sits on the outline where the ray from the zone centre
+  to the remote end leaves it, so the placer pulls the components the right way.
+- **Nets:** plane nets are excluded.
+
+Run `optimize_placement` of CadMust-Neo on the model.
+
+**`check_zone_placement`** takes the design (`filePath`, `fileContent` or `jobId`) and the placed
+model (`modelPath` or `model`). It returns:
+
+- **`placements`:** the new placement of every component: KiCad mm, angle, side, offset and turn.
+- **`croppedArea`:** the area the placed footprints really take.
+- **`areaGrowth`:** how far that area grows past the area the same footprints took before, per side.
+- **`boardGrowth`:** how far it grows past the board outline, per side.
+- **`collisions`:** the components outside the zone it collides with, on the same side or through
+  hole.
+
+The coordinator decides whether to move the neighbours or enlarge the board.
 
 Logs: the lines of a job's own thread go to that job; lines of worker threads (zoned routing,
 optimizer) go to every job running at that time.
