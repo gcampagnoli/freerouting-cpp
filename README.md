@@ -166,11 +166,46 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 16) and `includeNets`. It returns an array of zones, in the order and numbering of the zoned
 routing log, each with:
 
-- its rectangle (`x0Mm`, `y0Mm`, `x1Mm`, `y1Mm`, `widthMm`, `heightMm`, in board coordinates);
-- its centre;
+- its rectangle: `rectMm` in KiCad coordinates, plus `x0Mm`, `y0Mm`, `x1Mm`, `y1Mm`, `widthMm`,
+  `heightMm` in DSN coordinates (y up, kept for compatibility);
+- its centre: `centreMm` in KiCad coordinates, plus `centreXMm` / `centreYMm` in DSN coordinates;
 - `localConnections` and `backbones`;
 - the airline length;
 - the number of nets, and with `includeNets` their names.
+
+### Revisions, answer envelope and coordinates (C++ only)
+
+These additions let a coordinator agent keep track of the board state.
+
+**Board revision.** `board_revision` is a hash of the design bytes (`dsn-<16 hex>`). Any change to
+the file changes it. It is returned in these places:
+
+- the answers of `get_board_zones`, `extract_zone_model` and `check_zone_placement`;
+- `get_job_details` (input revision);
+- the body of `get_job_drc_report` and `autoroute_board`.
+
+**Stale revisions.** `get_board_zones`, `extract_zone_model`, `check_zone_placement` and
+`autoroute_board` take `expectedRevision`. If the design changed, the call is rejected:
+
+- the first three answer `status: STALE_REVISION`, with the current revision and the next action
+  `reload`;
+- `autoroute_board` answers 409.
+
+**Answer envelope.** `get_board_zones`, `extract_zone_model` and `check_zone_placement` start their
+answer with these fields:
+
+- `status`: `OK`, `NEEDS_SPACE`, `NEEDS_ATTENTION` or `STALE_REVISION`;
+- `board_revision`;
+- `warnings`: not blocking;
+- `violations`: blocking, for example collisions or a zone outside the board;
+- `next_actions`: suggestions `{action, detail}`. They are options and are never applied.
+
+The rest of the result follows at top level, with the same fields as before. The REST-style tools
+keep their `{status, contentType, body}` form, where `status` is the HTTP code.
+
+**Coordinates.** The new fields are in KiCad millimetres, with y pointing down. The fields kept for
+compatibility stay in DSN coordinates (y up) and are labelled as such. `get_job_drc_report` takes
+`kicadCoordinates: true` to report positions with KiCad's y; by default it keeps Java's DSN y.
 
 ### Zone placement with CadMust-Neo
 

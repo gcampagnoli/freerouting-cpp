@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <cstdint>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -326,6 +327,38 @@ Json drcViolationJson(const drc::DrcReportViolation& v) {
 }
 
 /// Java KiCadDrcReport (Gson field order), or its toCompactJsonObject.
+/// Revision of a design: FNV-1a 64 of its bytes. Any change of the file changes it.
+std::string boardRevision(const std::string& bytes) {
+  std::uint64_t hash = 1469598103934665603ull;
+  for (unsigned char c : bytes) {
+    hash ^= c;
+    hash *= 1099511628211ull;
+  }
+  char buffer[32];
+  std::snprintf(buffer, sizeof buffer, "dsn-%016llx", static_cast<unsigned long long>(hash));
+  return buffer;
+}
+
+/// A suggested next step: an option for the coordinator, never applied by the tool.
+Json action(const std::string& name, const std::string& detail) {
+  return Json::object({{"action", name}, {"detail", detail}});
+}
+
+/// The answer envelope of the design tools: status, board_revision, warnings, violations and
+/// next_actions first, then the fields of the result (kept at top level for compatibility).
+Json envelope(const std::string& status, const std::string& revision, Json warnings, Json violations, Json next,
+              const Json& result) {
+  Json out = Json::object({{"status", status},
+                           {"board_revision", revision},
+                           {"warnings", std::move(warnings)},
+                           {"violations", std::move(violations)},
+                           {"next_actions", std::move(next)}});
+  for (const auto& [key, value] : result.members()) {
+    if (out.find(key) == nullptr) out.set(key, value);
+  }
+  return out;
+}
+
 Json drcReportJson(const drc::DrcReport& report, bool compact) {
   if (compact) {
     auto sample = [](const std::vector<drc::DrcReportViolation>& list) {
@@ -389,6 +422,31 @@ Json restOutputSchema() {
 Json tool(const std::string& name, const std::string& description, Json input, Json output) {
   return Json::object({{"name", name}, {"description", description}, {"inputSchema", std::move(input)},
                        {"outputSchema", std::move(output)}});
+}
+
+/// Adds properties to an object schema.
+Json withProperties(Json s, std::initializer_list<Json::Member> extra) {
+  Json props = s["properties"];
+  for (const Json::Member& m : extra) props.set(m.first, m.second);
+  s.set("properties", props);
+  return s;
+}
+
+Json expectedRevisionProp() {
+  return prop("string", "Reject the call with status STALE_REVISION if the design's board_revision differs.");
+}
+
+/// The envelope fields of the design tools (see envelope()).
+Json withEnvelope(Json s) {
+  Json list = Json::object({{"type", "array"}});
+  return withProperties(
+      std::move(s),
+      {{"status", prop("string", "OK, NEEDS_SPACE, NEEDS_ATTENTION or STALE_REVISION.")},
+       {"board_revision", prop("string", "Revision of the design the answer was computed on (hash of the DSN).")},
+       {"warnings", Json::object({{"type", "array"}, {"description", "Points to look at; not blocking."}})},
+       {"violations", Json::object({{"type", "array"}, {"description", "Blocking problems."}})},
+       {"next_actions", Json::object({{"type", "array"},
+                                      {"description", "Suggested steps {action, detail}; options, never applied."}})}});
 }
 
 Json jobIdProp() { return prop("string", "Unique identifier of the job (from enqueue_job)."); }
@@ -459,7 +517,8 @@ Json toolList() {
                   "board when the job has finished, else on the input design. compact=true returns totals and "
                   "the first 10 entries of each list.",
                   schema({{"jobId", jobIdProp()},
-                          {"compact", prop("boolean", "Token saving summary instead of the full report.")}},
+                          {"compact", prop("boolean", "Token saving summary instead of the full report.")},
+                          {"kicadCoordinates", prop("boolean", "C++ only: positions in KiCad coordinates (y down) instead of the DSN y.")}},
                          {"jobId"}),
                   rest));
   tools.push(tool("get_job_drc_summary", "Clearance violations and unrouted connections of a finished job.",
@@ -474,7 +533,8 @@ Json toolList() {
                                                           {"description", "SES and/or DRC_SUMMARY (default SES)."}})},
                           {"outputPath", prop("string", "C++ only: write the SES here instead of returning it.")},
                           {"timeoutSeconds", prop("integer", "Routing budget in seconds (default 300).")},
-                          {"routerSettings", settingsProp()}}),
+                          {"routerSettings", settingsProp()},
+                          {"expectedRevision", expectedRevisionProp()}}),
                   rest));
   tools.push(tool("encode_base64",
                   "Encodes a UTF-8 text (like a DSN file) into Base64. Use this tool instead of shell commands.",
@@ -497,7 +557,9 @@ Json toolList() {
                   schema({{"message", prop("string", "What was done.")}}, {"message"})));
   Json zoneItem = schema(
       {{"id", prop("integer", "Zone number (the zone N of the zoned routing log).")},
-       {"x0Mm", prop("number", "Rectangle, left (mm, board coordinates).")},
+       {"rectMm", prop("object", "Rectangle in KiCad coordinates (y down): xMinMm, yMinMm, xMaxMm, yMaxMm.")},
+       {"centreMm", prop("object", "Mean midpoint of the local connections, KiCad coordinates: xMm, yMm.")},
+       {"x0Mm", prop("number", "Rectangle, left (mm, DSN coordinates, y up; kept for compatibility).")},
        {"y0Mm", prop("number", "Rectangle, bottom.")},
        {"x1Mm", prop("number", "Rectangle, right.")},
        {"y1Mm", prop("number", "Rectangle, top.")},
@@ -519,8 +581,9 @@ Json toolList() {
                           {"jobId", prop("string", "Use the input and settings of this job instead.")},
                           {"persistence", prop("number", "Hill separation, 0..1 (default zoned_persistence or 0.2).")},
                           {"minConnections", prop("integer", "Least local connections of a zone (default zoned_min_connections or 16).")},
-                          {"includeNets", prop("boolean", "List the net names of each zone.")}}),
-                  schema({{"design", prop("string", "Design name.")},
+                          {"includeNets", prop("boolean", "List the net names of each zone.")},
+                          {"expectedRevision", expectedRevisionProp()}}),
+                  withEnvelope(schema({{"design", prop("string", "Design name.")},
                           {"unit", prop("string", "mm")},
                           {"persistence", prop("number", "Persistence used.")},
                           {"minConnections", prop("integer", "Minimum used.")},
@@ -528,8 +591,7 @@ Json toolList() {
                           {"localConnections", prop("integer", "Local to a zone.")},
                           {"backboneConnections", prop("integer", "Leaving a zone.")},
                           {"unzonedConnections", prop("integer", "In no zone.")},
-                          {"zones", Json::object({{"type", "array"}, {"items", zoneItem}})}},
-                         {"zones"})));
+                          {"zones", Json::object({{"type", "array"}, {"items", zoneItem}})}}))));
   tools.push(tool(
       "extract_zone_model",
       "C++ only. One zone of get_board_zones as a cadmust-model/1 board model for the CadMust-Neo placer "
@@ -546,9 +608,10 @@ Json toolList() {
               {"persistence", prop("number", "As in get_board_zones (default zoned_persistence or 0.2).")},
               {"minConnections", prop("integer", "As in get_board_zones (default zoned_min_connections or 16).")},
               {"fill", prop("number", "Largest share of the outline the footprints may cover, 0..1 (default 0.5).")},
-              {"outputPath", prop("string", "Write the model here; without it the model is returned inline.")}},
+              {"outputPath", prop("string", "Write the model here; without it the model is returned inline.")},
+              {"expectedRevision", expectedRevisionProp()}},
              {"zoneId"}),
-      schema({{"zone", prop("integer", "Zone id.")},
+      withEnvelope(schema({{"zone", prop("integer", "Zone id.")},
               {"footprints", prop("integer", "Components of the zone.")},
               {"moveable", prop("integer", "Not position fixed.")},
               {"edgePads", prop("integer", "FR_EDGE_ footprints for the remote ends.")},
@@ -556,7 +619,7 @@ Json toolList() {
               {"zoneRect", prop("object", "Zone rectangle, mm (KiCad coordinates).")},
               {"fill", prop("number", "Share of the outline the footprints cover.")},
               {"outputPath", prop("string", "Where the model was written.")},
-              {"model", prop("object", "The model, when outputPath is not given.")}})));
+              {"model", prop("object", "The model, when outputPath is not given.")}}))));
   tools.push(tool(
       "check_zone_placement",
       "C++ only. A zone model placed by CadMust-Neo (optimize_placement output) back against the design: the "
@@ -568,8 +631,9 @@ Json toolList() {
               {"fileContent", prop("string", "DSN design text (instead of filePath).")},
               {"jobId", prop("string", "Use the input of this job instead.")},
               {"modelPath", prop("string", "Path of the optimized cadmust-model/1 file.")},
-              {"model", prop("object", "The optimized model inline (instead of modelPath).")}}),
-      schema({{"placements", Json::object({{"type", "array"}, {"items", Json::object({{"type", "object"}})},
+              {"model", prop("object", "The optimized model inline (instead of modelPath).")},
+              {"expectedRevision", expectedRevisionProp()}}),
+      withEnvelope(schema({{"placements", Json::object({{"type", "array"}, {"items", Json::object({{"type", "object"}})},
                                           {"description", "reference, xMm, yMm, angleDeg, side, moved, ..."}})},
               {"croppedArea", prop("object", "Area of the placed footprints, mm.")},
               {"originalArea", prop("object", "Area the same footprints took before, mm.")},
@@ -578,7 +642,7 @@ Json toolList() {
               {"collisions", Json::object({{"type", "array"}, {"items", Json::object({{"type", "object"}})},
                                           {"description", "Footprint boxes overlapping components outside the zone."}})},
               {"fitsBoard", prop("boolean", "The cropped area lies in the board outline.")},
-              {"boardGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the board outline.")}})));
+              {"boardGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the board outline.")}}))));
   return tools;
 }
 
@@ -858,6 +922,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                              {"createdAt", isoTime(job.createdAt)}});
     if (!job.inputName.empty()) {
       out.set("input", Json::object({{"filename", job.inputName}, {"size", static_cast<double>(job.inputBytes.size())}}));
+      out.set("board_revision", boardRevision(job.inputBytes));
     }
     if (job.startedAt) out.set("startedAt", isoTime(*job.startedAt));
     if (job.finishedAt) out.set("finishedAt", isoTime(*job.finishedAt));
@@ -916,7 +981,10 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     writeFile(path, ses);
     return Json::object({{"message", "Saved the routed session (" + std::to_string(ses.size()) + " bytes) to '" + path + "'."}});
   }
-  auto loadDesign = [&](core::RoutingJob& routingJob, std::string& designName) {
+  // Reads the design of filePath / fileContent / jobId. When expectedRevision is given and differs
+  // from the revision of the bytes, returns the STALE_REVISION answer instead of preparing the board.
+  auto loadDesign = [&](core::RoutingJob& routingJob, std::string& designName,
+                        std::string& revision) -> std::optional<Json> {
     std::string bytes;
     designName = "design.dsn";
     std::vector<std::string> settingsArgs;
@@ -934,22 +1002,37 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       designName = std::filesystem::path(path).filename().string();
     }
     if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
+    revision = boardRevision(bytes);
+    if (std::string expected = argString(args, "expectedRevision"); !expected.empty() && expected != revision) {
+      return envelope("STALE_REVISION", revision, Json::array(), Json::array(),
+                      Json::array({action("reload", "The design changed since revision " + expected +
+                                                        ": read it again and recompute from revision " +
+                                                        revision + ".")}),
+                      Json::object({{"design", designName}, {"expected_revision", expected}}));
+    }
     routingJob.name = designName;
     routingJob.shortName = std::filesystem::path(designName).stem().string();
     std::string error;
     if (!core::prepareDsnJob(routingJob, bytes, designName, settingsArgs, error)) {
       throw std::runtime_error("cannot read the design: " + error);
     }
+    return std::nullopt;
+  };
+  auto zoneParameters = [&](core::RoutingJob& routingJob, double& persistence, int& minConnections) {
+    const settings::AutorouterSettings& autorouter = *routingJob.routerSettings->autorouter;
+    persistence = arg(args, "persistence").isNumber() ? arg(args, "persistence").asNumber()
+                                                      : autorouter.zonedPersistence.value_or(0.2);
+    minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
+                                                            : autorouter.zonedMinConnections.value_or(16);
   };
   if (name == "extract_zone_model") {
     core::RoutingJob routingJob;
     std::string designName;
-    loadDesign(routingJob, designName);
-    const settings::AutorouterSettings& autorouter = *routingJob.routerSettings->autorouter;
-    double persistence = arg(args, "persistence").isNumber() ? arg(args, "persistence").asNumber()
-                                                             : autorouter.zonedPersistence.value_or(0.2);
-    int minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
-                                                                : autorouter.zonedMinConnections.value_or(16);
+    std::string revision;
+    if (std::optional<Json> stale = loadDesign(routingJob, designName, revision)) return *stale;
+    double persistence = 0;
+    int minConnections = 0;
+    zoneParameters(routingJob, persistence, minConnections);
     if (!arg(args, "zoneId").isNumber()) throw std::runtime_error("zoneId is required");
     int zoneId = static_cast<int>(arg(args, "zoneId").asNumber());
     double fill = arg(args, "fill").isNumber() ? arg(args, "fill").asNumber() : 0.5;
@@ -964,18 +1047,33 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     summary.set("design", designName);
     summary.set("persistence", persistence);
     summary.set("minConnections", minConnections);
-    if (std::string out = argString(args, "outputPath"); !out.empty()) {
+    std::string out = argString(args, "outputPath");
+    if (!out.empty()) {
       writeFile(out, model.dump());
       summary.set("outputPath", out);
     } else {
       summary.set("model", model);
     }
-    return summary;
+    Json warnings = Json::array();
+    if (summary["locked"].asNumber() > 0) {
+      warnings.push(std::to_string(static_cast<int>(summary["locked"].asNumber())) +
+                    " component(s) are position fixed and stay where they are.");
+    }
+    if (summary["moveable"].asNumber() == 0) warnings.push("No component of the zone can move.");
+    if (summary["edgePads"].asNumber() == 0) warnings.push("No connection leaves the zone: no edge pad.");
+    Json next = Json::array();
+    next.push(action("optimize_placement",
+                     "CadMust-Neo: optimize_placement(model_path=" + (out.empty() ? std::string("<model>") : out) +
+                         ", output_path=<placed model>, seed=<n>)."));
+    next.push(action("check_zone_placement", "check_zone_placement(modelPath=<placed model>, expectedRevision=" +
+                                                 revision + ") on the same design."));
+    return envelope("OK", revision, warnings, Json::array(), next, summary);
   }
   if (name == "check_zone_placement") {
     core::RoutingJob routingJob;
     std::string designName;
-    loadDesign(routingJob, designName);
+    std::string revision;
+    if (std::optional<Json> stale = loadDesign(routingJob, designName, revision)) return *stale;
     Json model;
     if (std::string path = argString(args, "modelPath"); !path.empty()) {
       model = Json::parse(readFile(path));
@@ -986,44 +1084,59 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     }
     Json result = checkZonePlacement(*routingJob.board, model);
     result.set("design", designName);
-    return result;
+    Json warnings = Json::array();
+    Json violations = Json::array();
+    Json next = Json::array();
+    for (const Json& c : result["collisions"].items()) {
+      violations.push(Json::object({{"type", "collision"},
+                                    {"reference", c["reference"]},
+                                    {"collidesWith", c["collidesWith"]},
+                                    {"side", c["side"]}}));
+    }
+    if (!result["fitsBoard"].asBool()) {
+      violations.push(Json::object({{"type", "outside_board"}, {"growth", result["boardGrowth"]}}));
+      next.push(action("enlarge_board", "The placed zone leaves the board outline: enlarge the board by boardGrowth "
+                                        "or optimize again with a smaller outline (fill closer to 1)."));
+    }
+    if (!result["fitsOriginalArea"].asBool()) {
+      warnings.push("The placed zone takes more room than the same footprints did before (areaGrowth).");
+      next.push(action("make_room", "Move the neighbouring components by areaGrowth, or optimize again with "
+                                    "a smaller outline."));
+    }
+    if (!result["collisions"].items().empty()) {
+      next.push(action("move_neighbours", "Move the components in collisions out of the cropped area, or keep "
+                                          "them in the model as locked footprints and optimize again."));
+    }
+    if (!result["unknownReferences"].items().empty()) {
+      warnings.push("Some references of the model are not in the design (unknownReferences).");
+    }
+    if (violations.items().empty() && result["fitsOriginalArea"].asBool()) {
+      next.push(action("apply_placements", "Apply placements in KiCad (x, y, angle, side), then route."));
+    }
+    std::string status = !violations.items().empty()             ? "NEEDS_ATTENTION"
+                         : !result["fitsOriginalArea"].asBool() ? "NEEDS_SPACE"
+                                                                : "OK";
+    return envelope(status, revision, warnings, violations, next, result);
   }
   if (name == "get_board_zones") {
-    std::string bytes;
-    std::string designName = "design.dsn";
-    std::vector<std::string> settingsArgs;
-    if (std::string jobId = argString(args, "jobId"); !jobId.empty()) {
-      std::shared_ptr<McpJob> job = findJob(jobId);
-      if (job == nullptr) throw std::runtime_error("unknown jobId");
-      std::lock_guard<std::mutex> lock(job->mutex);
-      bytes = job->inputBytes;
-      designName = job->inputName;
-      settingsArgs = job->settingsArgs;
-    } else if (arg(args, "fileContent").isString()) {
-      bytes = arg(args, "fileContent").asString();
-    } else if (std::string path = argString(args, "filePath"); !path.empty()) {
-      bytes = readFile(path);
-      designName = std::filesystem::path(path).filename().string();
-    }
-    if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
     core::RoutingJob routingJob;
-    routingJob.name = designName;
-    routingJob.shortName = std::filesystem::path(designName).stem().string();
-    std::string error;
-    if (!core::prepareDsnJob(routingJob, bytes, designName, settingsArgs, error)) {
-      throw std::runtime_error("cannot read the design: " + error);
-    }
-    const settings::AutorouterSettings& autorouter = *routingJob.routerSettings->autorouter;
-    double persistence = arg(args, "persistence").isNumber() ? arg(args, "persistence").asNumber()
-                                                             : autorouter.zonedPersistence.value_or(0.2);
-    int minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
-                                                                : autorouter.zonedMinConnections.value_or(16);
+    std::string designName;
+    std::string revision;
+    if (std::optional<Json> stale = loadDesign(routingJob, designName, revision)) return *stale;
+    double persistence = 0;
+    int minConnections = 0;
+    zoneParameters(routingJob, persistence, minConnections);
     bool includeNets = arg(args, "includeNets").isBool() && arg(args, "includeNets").asBool();
     autoroute::zoned::ZoneSearchSummary summary =
         autoroute::zoned::findZones(*routingJob.board, persistence, minConnections, includeNets);
     Json zones = Json::array();
     for (const autoroute::zoned::ZoneSummary& z : summary.zones) {
       Json zone = Json::object({{"id", z.id},
+                                {"rectMm", Json::object({{"xMinMm", z.x0Mm},
+                                                         {"yMinMm", -z.y1Mm},
+                                                         {"xMaxMm", z.x1Mm},
+                                                         {"yMaxMm", -z.y0Mm}})},
+                                {"centreMm", Json::object({{"xMm", z.centreXMm}, {"yMm", -z.centreYMm}})},
                                 {"x0Mm", z.x0Mm},
                                 {"y0Mm", z.y0Mm},
                                 {"x1Mm", z.x1Mm},
@@ -1043,15 +1156,30 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       }
       zones.push(zone);
     }
-    return Json::object({{"design", designName},
-                         {"unit", "mm"},
-                         {"persistence", persistence},
-                         {"minConnections", minConnections},
-                         {"openConnections", summary.openConnections},
-                         {"localConnections", summary.localConnections},
-                         {"backboneConnections", summary.backboneConnections},
-                         {"unzonedConnections", summary.unzonedConnections},
-                         {"zones", zones}});
+    Json result = Json::object({{"design", designName},
+                                {"unit", "mm"},
+                                {"coordinates", "rectMm and centreMm: KiCad (y down). x0Mm..y1Mm, centreXMm, "
+                                                "centreYMm: DSN (y up), kept for compatibility."},
+                                {"persistence", persistence},
+                                {"minConnections", minConnections},
+                                {"openConnections", summary.openConnections},
+                                {"localConnections", summary.localConnections},
+                                {"backboneConnections", summary.backboneConnections},
+                                {"unzonedConnections", summary.unzonedConnections},
+                                {"zones", zones}});
+    Json warnings = Json::array();
+    if (summary.zones.size() < 2) {
+      warnings.push("Fewer than two zones: the zoned router would route the board as a whole.");
+    }
+    if (summary.unzonedConnections > 0) {
+      warnings.push(std::to_string(summary.unzonedConnections) + " open connection(s) lie in no zone.");
+    }
+    Json next = Json::array();
+    if (!summary.zones.empty()) {
+      next.push(action("extract_zone_model", "extract_zone_model(zoneId=<id>, expectedRevision=" + revision +
+                                                 ", the same persistence and minConnections) to place a zone."));
+    }
+    return envelope("OK", revision, warnings, Json::array(), next, result);
   }
 
   // ---- REST style tools ----
@@ -1283,7 +1411,19 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     }
     drc::DrcReport report = drc::generateDrcReport(*board->board, inputName.empty() ? "unknown" : inputName, "mm",
                                                    std::string("freerouting-cpp ") + FREEROUTING_CPP_VERSION);
-    return restResult(200, drcReportJson(report, compact));
+    // C++ only: KiCad coordinates (y down) instead of the Java report's DSN y.
+    bool kicad = arg(args, "kicadCoordinates").isBool() && arg(args, "kicadCoordinates").asBool();
+    if (kicad) {
+      for (auto* list : {&report.violations, &report.unconnectedItems}) {
+        for (drc::DrcReportViolation& v : *list) {
+          for (drc::DrcReportItem& item : v.items) item.y = -item.y;
+        }
+      }
+    }
+    Json body = drcReportJson(report, compact);
+    body.set("board_revision", boardRevision(inputBytes));
+    body.set("coordinates", kicad ? "KiCad (y down)" : "DSN (y up)");
+    return restResult(200, body);
   }
   if (name == "get_job_drc_summary") {
     std::lock_guard<std::mutex> lock(job->mutex);
@@ -1307,6 +1447,10 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       designName = std::filesystem::path(path).filename().string();
     } else {
       return restError(400, "Neither fileContent nor filePath was provided for the design.");
+    }
+    if (std::string expected = argString(args, "expectedRevision");
+        !expected.empty() && expected != boardRevision(bytes)) {
+      return restError(409, "STALE_REVISION: the design is at revision " + boardRevision(bytes) + ", not " + expected + ".");
     }
     if (!argString(args, "rulesPath").empty() || arg(args, "rulesContent").isString() ||
         !argString(args, "sessionPath").empty() || arg(args, "sessionContent").isString()) {
@@ -1361,7 +1505,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     }
     std::lock_guard<std::mutex> lock(job->mutex);
     Json body = Json::object({{"jobId", job->id}, {"sessionId", job->sessionId}, {"status", job->state},
-                              {"durationSeconds", seconds}});
+                              {"board_revision", boardRevision(job->inputBytes)}, {"durationSeconds", seconds}});
     if (!job->statistics.isNull()) {
       for (const auto& [k, v] : job->statistics.members()) body.set(k, v);
     }
