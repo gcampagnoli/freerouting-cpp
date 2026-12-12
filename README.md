@@ -160,6 +160,7 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 | `get_system_status`, `get_system_environment`, `encode_base64`, `decode_base64` | Utilities. |
 | `get_board_zones` | C++ only: the zones of the zoned router, without routing. |
 | `extract_zone_model`, `check_zone_placement` | C++ only: one zone to the CadMust-Neo placer and back (see below). |
+| `route_zone_placement` | C++ only: routes a placed zone to measure how routable the placement is (see below). |
 
 `get_board_zones` takes `filePath`, `fileContent` or `jobId`, and optionally `persistence`,
 `minConnections` (defaults: the job's `zoned_persistence` / `zoned_min_connections`, else 0.2 /
@@ -254,6 +255,28 @@ model (`modelPath` or `model`). It returns:
   hole.
 
 The coordinator decides whether to move the neighbours or enlarge the board.
+
+**`route_zone_placement`** judges a placement by routing it. It takes the design and the placed
+model (`modelPath` or `model`) and does the following:
+
+1. Applies the model to the design: the `(place ...)` entries of its footprints get the new
+   position, side and rotation in the DSN's placement unit. `FR_EDGE_` pads are skipped.
+2. Routes the rectangle of the model outline as one zone of the zoned router, on a copy:
+   - connections with both ends inside are local;
+   - connections leaving the rectangle end at stub vias on its border;
+   - the copper outside goes, and a keepout closes the border.
+3. With `compareOriginal` (default true), routes the same rectangle with the original placement.
+
+Options:
+
+- `ripUp` (default true) first removes the traces and vias of the nets with a pin in the zone, so
+  both placements are routed from scratch.
+- `timeoutSeconds` is the budget of each run (default 300).
+- `outputDsnPath` saves the design with the placements applied.
+
+For each run it reports open connections before and after, completion, traces, vias, trace length
+and times. `comparison` gives the placed run minus the original. `status` is `OK` only when nothing
+is left unrouted. With the model unchanged, both runs give the same result.
 
 Logs: the lines of a job's own thread go to that job; lines of worker threads (zoned routing,
 optimizer) go to every job running at that time.

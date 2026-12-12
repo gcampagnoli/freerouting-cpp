@@ -651,6 +651,32 @@ Json toolList() {
                                           {"description", "Footprint boxes overlapping components outside the zone."}})},
               {"fitsBoard", prop("boolean", "The cropped area lies in the board outline.")},
               {"boardGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the board outline.")}}))));
+  Json zoneRouting = prop("object", "localConnections, backbones, stubsPlaced, stubsMissing, rippedUp, unroutedBefore, "
+                                    "unroutedAfter, completion, traces, vias, traceLengthMm, setupSeconds, "
+                                    "routeSeconds, violationsBefore.");
+  tools.push(tool(
+      "route_zone_placement",
+      "C++ only: routes a placed zone model to measure how routable the placement is. Applies the model's "
+      "placements to the design (FR_EDGE_ pads skipped), then routes the rectangle of the model outline as a "
+      "zone of the zoned router (connections leaving it end at stub vias on its border) and, with "
+      "compareOriginal, the same rectangle with the original placement. Changes no file unless "
+      "outputDsnPath is given.",
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+              {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+              {"jobId", prop("string", "Use the input of this job.")},
+              {"modelPath", prop("string", "The placed (optimized) zone model.")},
+              {"model", prop("object", "The placed model inline (instead of modelPath).")},
+              {"ripUp", prop("boolean", "Remove the traces and vias of the nets with a pin in the zone first, so "
+                                        "both placements are routed from scratch (default true).")},
+              {"compareOriginal", prop("boolean", "Route the original placement too (default true).")},
+              {"timeoutSeconds", prop("number", "Routing budget of each run in seconds (default 300).")},
+              {"outputDsnPath", prop("string", "Write the design with the placements applied here.")},
+              {"expectedRevision", expectedRevisionProp()}}),
+      withEnvelope(schema({{"placementsApplied", prop("object", "applied (count), unit, unknownReferences.")},
+                           {"placed", zoneRouting},
+                           {"original", zoneRouting},
+                           {"comparison", prop("object", "unroutedDelta, viasDelta, traceLengthDeltaMm, better "
+                                                         "(placed minus original).")}}))));
   return tools;
 }
 
@@ -989,13 +1015,8 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     writeFile(path, ses);
     return Json::object({{"message", "Saved the routed session (" + std::to_string(ses.size()) + " bytes) to '" + path + "'."}});
   }
-  // Reads the design of filePath / fileContent / jobId. When expectedRevision is given and differs
-  // from the revision of the bytes, returns the STALE_REVISION answer instead of preparing the board.
-  auto loadDesign = [&](core::RoutingJob& routingJob, std::string& designName,
-                        std::string& revision) -> std::optional<Json> {
-    std::string bytes;
+  auto readDesign = [&](std::string& bytes, std::string& designName, std::vector<std::string>& settingsArgs) {
     designName = "design.dsn";
-    std::vector<std::string> settingsArgs;
     if (std::string jobId = argString(args, "jobId"); !jobId.empty()) {
       std::shared_ptr<McpJob> job = findJob(jobId);
       if (job == nullptr) throw std::runtime_error("unknown jobId");
@@ -1010,7 +1031,8 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       designName = std::filesystem::path(path).filename().string();
     }
     if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
-    revision = boardRevision(bytes);
+  };
+  auto staleAnswer = [&](const std::string& revision, const std::string& designName) -> std::optional<Json> {
     if (std::string expected = argString(args, "expectedRevision"); !expected.empty() && expected != revision) {
       return envelope("STALE_REVISION", revision, Json::array(), Json::array(),
                       Json::array({action("reload", "The design changed since revision " + expected +
@@ -1018,12 +1040,27 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                                         revision + ".")}),
                       Json::object({{"design", designName}, {"expected_revision", expected}}));
     }
+    return std::nullopt;
+  };
+  auto prepareBoard = [&](core::RoutingJob& routingJob, const std::string& bytes, const std::string& designName,
+                          const std::vector<std::string>& settingsArgs) {
     routingJob.name = designName;
     routingJob.shortName = std::filesystem::path(designName).stem().string();
     std::string error;
     if (!core::prepareDsnJob(routingJob, bytes, designName, settingsArgs, error)) {
       throw std::runtime_error("cannot read the design: " + error);
     }
+  };
+  // Reads the design of filePath / fileContent / jobId. When expectedRevision is given and differs
+  // from the revision of the bytes, returns the STALE_REVISION answer instead of preparing the board.
+  auto loadDesign = [&](core::RoutingJob& routingJob, std::string& designName,
+                        std::string& revision) -> std::optional<Json> {
+    std::string bytes;
+    std::vector<std::string> settingsArgs;
+    readDesign(bytes, designName, settingsArgs);
+    revision = boardRevision(bytes);
+    if (std::optional<Json> stale = staleAnswer(revision, designName)) return stale;
+    prepareBoard(routingJob, bytes, designName, settingsArgs);
     return std::nullopt;
   };
   auto zoneParameters = [&](core::RoutingJob& routingJob, double& persistence, int& minConnections) {
@@ -1169,6 +1206,102 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     std::string status = !violations.items().empty()             ? "NEEDS_ATTENTION"
                          : !result["fitsOriginalArea"].asBool() ? "NEEDS_SPACE"
                                                                 : "OK";
+    return envelope(status, revision, warnings, violations, next, result);
+  }
+  if (name == "route_zone_placement") {
+    std::string bytes;
+    std::string designName;
+    std::vector<std::string> settingsArgs;
+    readDesign(bytes, designName, settingsArgs);
+    std::string revision = boardRevision(bytes);
+    if (std::optional<Json> stale = staleAnswer(revision, designName)) return *stale;
+    Json model;
+    if (std::string path = argString(args, "modelPath"); !path.empty()) {
+      model = Json::parse(readFile(path));
+    } else if (arg(args, "model").isObject()) {
+      model = arg(args, "model");
+    } else {
+      throw std::runtime_error("modelPath or model is required");
+    }
+    bool ripUp = !arg(args, "ripUp").isBool() || arg(args, "ripUp").asBool();
+    bool compare = !arg(args, "compareOriginal").isBool() || arg(args, "compareOriginal").asBool();
+    double timeout = arg(args, "timeoutSeconds").isNumber() ? arg(args, "timeoutSeconds").asNumber() : 300.0;
+    Json applied;
+    std::string placedBytes = applyZonePlacement(bytes, model, applied);
+    if (std::string out = argString(args, "outputDsnPath"); !out.empty()) writeFile(out, placedBytes);
+
+    auto route = [&](const std::string& design) {
+      core::RoutingJob routingJob;
+      prepareBoard(routingJob, design, designName, settingsArgs);
+      ZoneRect rect = zoneModelRect(*routingJob.board, model);
+      routingJob.timeoutAt = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(static_cast<long long>(timeout * 1000));
+      autoroute::zoned::ZoneRouteResult r =
+          autoroute::zoned::routeZoneRect(routingJob, rect.x0, rect.y0, rect.x1, rect.y1, ripUp);
+      Json out = Json::object({{"ok", r.ok},
+                               {"localConnections", r.localConnections},
+                               {"backbones", r.backbones},
+                               {"stubsPlaced", r.stubsPlaced},
+                               {"stubsMissing", r.stubsMissing},
+                               {"rippedUp", r.rippedUp},
+                               {"unroutedBefore", r.unroutedBefore},
+                               {"unroutedAfter", r.unroutedAfter},
+                               {"completion", r.unroutedBefore > 0 ? 1.0 - static_cast<double>(r.unroutedAfter) /
+                                                                              r.unroutedBefore
+                                                                   : 1.0},
+                               {"traces", r.traces},
+                               {"vias", r.vias},
+                               {"traceLengthMm", r.traceLengthMm},
+                               {"setupSeconds", r.setupSeconds},
+                               {"routeSeconds", r.routeSeconds},
+                               {"violationsBefore", r.violationsBefore}});
+      if (!r.error.empty()) out.set("error", r.error);
+      return std::make_pair(out, r);
+    };
+    auto [placedJson, placedResult] = route(placedBytes);
+    Json result = Json::object({{"design", designName}, {"placementsApplied", applied}, {"placed", placedJson}});
+    Json warnings = Json::array();
+    Json violations = Json::array();
+    Json next = Json::array();
+    if (!applied["unknownReferences"].items().empty()) {
+      warnings.push("Some references of the model are not in the placement of the design (placementsApplied).");
+    }
+    if (placedResult.stubsMissing > 0) {
+      warnings.push(std::to_string(placedResult.stubsMissing) +
+                    " backbone stub via(s) found no free spot on the border of the placed zone.");
+    }
+    std::string status = "OK";
+    if (!placedResult.ok) {
+      status = "NEEDS_ATTENTION";
+      violations.push(Json::object({{"type", "routing_failed"}, {"error", placedResult.error}}));
+    } else if (placedResult.unroutedAfter > 0) {
+      status = "NEEDS_ATTENTION";
+      violations.push(Json::object({{"type", "unrouted"}, {"count", placedResult.unroutedAfter}}));
+    }
+    if (compare) {
+      auto [originalJson, originalResult] = route(bytes);
+      result.set("original", originalJson);
+      int delta = placedResult.unroutedAfter - originalResult.unroutedAfter;
+      result.set("comparison",
+                 Json::object({{"unroutedDelta", delta},
+                               {"viasDelta", placedResult.vias - originalResult.vias},
+                               {"traceLengthDeltaMm", placedResult.traceLengthMm - originalResult.traceLengthMm},
+                               {"better", delta < 0 || (delta == 0 && placedResult.traceLengthMm +
+                                                                          placedResult.vias <
+                                                                      originalResult.traceLengthMm +
+                                                                          originalResult.vias)}}));
+      if (delta > 0) {
+        next.push(action("give_room", "The placement routes worse than the original: optimize again with more "
+                                      "room (a smaller fill) or the routability terms of the placer."));
+      }
+    }
+    if (status == "OK") {
+      next.push(action("apply_placements", "Apply the placements in KiCad (check_zone_placement gives x, y, angle, "
+                                           "side), then route the board."));
+    } else if (next.items().empty()) {
+      next.push(action("give_room", "Optimize again with more room (a smaller fill) or the routability terms of "
+                                    "the placer, then route the zone again."));
+    }
     return envelope(status, revision, warnings, violations, next, result);
   }
   if (name == "get_board_zones") {

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -591,6 +592,131 @@ Json checkZonePlacement(RoutingBoard& board, const Json& model) {
                        {"boardRect", boardRect.empty() ? Json() : rectMm(boardRect)},
                        {"boardGrowth", boardGrowth},
                        {"unknownReferences", unknown}});
+}
+
+namespace {
+
+bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+/// End (exclusive) of the parenthesized list starting at open (a '('), quotes respected.
+size_t listEnd(const std::string& text, size_t open) {
+  int depth = 0;
+  bool quoted = false;
+  for (size_t k = open; k < text.size(); k++) {
+    char c = text[k];
+    if (c == '"') quoted = !quoted;
+    if (quoted) continue;
+    if (c == '(') depth++;
+    if (c == ')' && --depth == 0) return k + 1;
+  }
+  return text.size();
+}
+
+/// The token at pos (after blanks): [start, end), quotes kept.
+std::pair<size_t, size_t> token(const std::string& text, size_t pos) {
+  while (pos < text.size() && isSpace(text[pos])) pos++;
+  size_t start = pos;
+  if (pos < text.size() && text[pos] == '"') {
+    pos = text.find('"', pos + 1);
+    pos = pos == std::string::npos ? text.size() : pos + 1;
+  } else {
+    while (pos < text.size() && !isSpace(text[pos]) && text[pos] != '(' && text[pos] != ')') pos++;
+  }
+  return {start, pos};
+}
+
+/// Nanometres per DSN unit.
+double nmPerUnit(const std::string& unit) {
+  if (unit == "um") return 1e3;
+  if (unit == "mm") return 1e6;
+  if (unit == "cm") return 1e7;
+  if (unit == "mil") return 25400;
+  if (unit == "inch") return 25.4e6;
+  throw std::runtime_error("unknown DSN unit '" + unit + "'");
+}
+
+/// The unit named by the first "(unit X)" in [from, to), or "" without one.
+std::string unitIn(const std::string& text, size_t from, size_t to) {
+  size_t k = text.find("(unit ", from);
+  if (k == std::string::npos || k >= to) return "";
+  auto [a, b] = token(text, k + 6);
+  return text.substr(a, b - a);
+}
+
+std::string number(double v) {
+  char buffer[64];
+  std::snprintf(buffer, sizeof buffer, "%.4f", v);
+  std::string out = buffer;
+  while (!out.empty() && out.back() == '0') out.pop_back();
+  if (!out.empty() && out.back() == '.') out.pop_back();
+  return out == "-0" ? "0" : out;
+}
+
+}  // namespace
+
+std::string applyZonePlacement(const std::string& dsn, const Json& model, Json& report) {
+  std::map<std::string, const Json*> placed;
+  for (const Json& fp : model["footprints"].items()) {
+    const std::string& reference = fp["reference"].asString();
+    if (reference.rfind(kZoneEdgePrefix, 0) == 0) continue;
+    placed[reference] = &fp;
+  }
+  size_t section = dsn.find("(placement");
+  if (section == std::string::npos) throw std::runtime_error("the design has no placement section");
+  size_t sectionEnd = listEnd(dsn, section);
+  std::string unit = unitIn(dsn, section, sectionEnd);
+  if (unit.empty()) unit = unitIn(dsn, 0, section);
+  if (unit.empty()) unit = "inch";  // the Specctra default
+  const double scale = nmPerUnit(unit);
+
+  std::string out;
+  out.reserve(dsn.size());
+  out.append(dsn, 0, section);
+  int applied = 0;
+  std::set<std::string> seen;
+  size_t pos = section;
+  for (;;) {
+    size_t place = dsn.find("(place ", pos);
+    if (place == std::string::npos || place >= sectionEnd) break;
+    auto [refStart, refEnd] = token(dsn, place + 7);
+    std::string reference = dsn.substr(refStart, refEnd - refStart);
+    if (reference.size() >= 2 && reference.front() == '"') reference = reference.substr(1, reference.size() - 2);
+    auto [xStart, xEnd] = token(dsn, refEnd);
+    auto [yStart, yEnd] = token(dsn, xEnd);
+    auto [sideStart, sideEnd] = token(dsn, yEnd);
+    auto [rotStart, rotEnd] = token(dsn, sideEnd);
+    auto it = placed.find(reference);
+    if (it == placed.end() || xStart == xEnd || yStart == yEnd || sideStart == sideEnd || rotStart == rotEnd) {
+      out.append(dsn, pos, refEnd - pos);
+      pos = refEnd;
+      continue;
+    }
+    const Json& fp = *it->second;
+    bool front = fp["is_front"].asBool();
+    double angle = fp["angle_deg"].asNumber();
+    double rotation = std::fmod(front ? angle : angle - 180.0, 360.0);
+    if (rotation < 0) rotation += 360.0;
+    out.append(dsn, pos, xStart - pos);
+    out += number(fp["x"].asNumber() / scale) + " " + number(-fp["y"].asNumber() / scale) + " " +
+           (front ? "front" : "back") + " " + number(rotation);
+    pos = rotEnd;
+    applied++;
+    seen.insert(reference);
+  }
+  out.append(dsn, pos, std::string::npos);
+  Json unknown = Json::array();
+  for (const auto& [reference, fp] : placed) {
+    if (seen.count(reference) == 0) unknown.push(reference);
+  }
+  report = Json::object({{"applied", applied}, {"unit", unit}, {"unknownReferences", unknown}});
+  return out;
+}
+
+ZoneRect zoneModelRect(RoutingBoard& board, const Json& model) {
+  const double upm = board.communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+  auto toBoard = [&](const char* key) { return model[key].asNumber() / kNmPerMm * upm; };
+  return ZoneRect{toBoard("outline_xmin"), -toBoard("outline_ymax"), toBoard("outline_xmax"),
+                  -toBoard("outline_ymin")};
 }
 
 }  // namespace freerouting::mcp

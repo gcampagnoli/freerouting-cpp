@@ -13,6 +13,8 @@
 
 #include "freerouting/mcp/Json.hpp"
 
+#include <string>
+
 namespace freerouting::board::facade {
 class RoutingBoard;
 }
@@ -30,5 +32,16 @@ Json buildZoneModel(board::facade::RoutingBoard& board, const autoroute::zoned::
 
 /// The placements of an optimized zone model and what they need from the board.
 Json checkZonePlacement(board::facade::RoutingBoard& board, const Json& model);
+
+/// The DSN text with the placements of a zone model: the (place ...) entry of every model footprint
+/// (FR_EDGE_ footprints skipped) gets the model's position, side and rotation, converted back to
+/// the placement unit of the DSN. report receives "applied" (count) and "unknownReferences".
+std::string applyZonePlacement(const std::string& dsn, const Json& model, Json& report);
+
+/// The model outline (KiCad nm) as a rectangle in DSN board units: x0, y0, x1, y1.
+struct ZoneRect {
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+ZoneRect zoneModelRect(board::facade::RoutingBoard& board, const Json& model);
 
 }  // namespace freerouting::mcp

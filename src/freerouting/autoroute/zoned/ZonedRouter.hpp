@@ -79,6 +79,33 @@ struct ZoneDetail {
 
 ZoneDetail findZoneDetail(board::facade::RoutingBoard& board, double persistence, int minConnections, int zoneId);
 
+/// The result of routeZoneRect.
+struct ZoneRouteResult {
+  bool ok = false;
+  std::string error;
+  int localConnections = 0;  // open connections with both ends in the rectangle
+  int backbones = 0;         // open connections leaving it (cut at a stub via on the border)
+  int stubsPlaced = 0;
+  int stubsMissing = 0;
+  int rippedUp = 0;          // traces and vias of the zone nets removed first (ripUp)
+  int unroutedBefore = 0;    // open connections of the zone copy before routing
+  int unroutedAfter = 0;
+  int traces = 0;            // traces and vias the router added (stub vias not counted)
+  int vias = 0;
+  double traceLengthMm = 0;
+  double setupSeconds = 0;
+  double routeSeconds = 0;
+  std::string violationsBefore;
+};
+
+/// Routes one rectangle (board units) of the job board as a zone of the zoned router: the open
+/// connections inside are local, those leaving it end at stub vias on its border, the copper
+/// outside goes, and a keepout closes the border. The job board itself is not routed. With ripUp the
+/// unfixed and fixed traces and vias of the nets that have a pin in the rectangle are removed from
+/// the job board first, so the zone is routed from scratch. Uses the job's router settings
+/// (optimizer and fanout off) and job.timeoutAt.
+ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, double x1, double y1, bool ripUp);
+
 class ZonedRouter {
  public:
   explicit ZonedRouter(core::RoutingJob& job);
