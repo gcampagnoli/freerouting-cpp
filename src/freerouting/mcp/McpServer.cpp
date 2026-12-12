@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <random>
@@ -608,6 +609,13 @@ Json toolList() {
               {"persistence", prop("number", "As in get_board_zones (default zoned_persistence or 0.2).")},
               {"minConnections", prop("integer", "As in get_board_zones (default zoned_min_connections or 16).")},
               {"fill", prop("number", "Largest share of the outline the footprints may cover, 0..1 (default 0.5).")},
+              {"allowedAngles", Json::object({{"type", "array"},
+                                              {"items", Json::object({{"type", "number"}})},
+                                              {"description", "Orientations (KiCad degrees) every moveable footprint "
+                                                              "may take, e.g. [0, 180]; written as allowed_angles_deg "
+                                                              "(CadMust-Neo C++). Default: any."}})},
+              {"allowedAnglesByReference", prop("object", "Per reference, e.g. {\"U3\": [0, 90]}; wins over "
+                                                          "allowedAngles.")},
               {"outputPath", prop("string", "Write the model here; without it the model is returned inline.")},
               {"expectedRevision", expectedRevisionProp()}},
              {"zoneId"}),
@@ -1044,6 +1052,51 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     }
     Json summary;
     Json model = buildZoneModel(*routingJob.board, zone, zoneId, fill, summary);
+    // Allowed orientations (CadMust-Neo C++ key allowed_angles_deg): allowedAngles for every
+    // moveable footprint, allowedAnglesByReference per reference (wins over allowedAngles).
+    Json warnings = Json::array();
+    const Json& allAngles = arg(args, "allowedAngles");
+    const Json& byReference = arg(args, "allowedAnglesByReference");
+    if (allAngles.isArray() || byReference.isObject()) {
+      auto normalized = [](const Json& list) {
+        Json out = Json::array();
+        for (const Json& a : list.items()) {
+          if (!a.isNumber()) throw std::runtime_error("allowed angles must be numbers (degrees)");
+          double v = std::fmod(a.asNumber(), 360.0);
+          out.push(v < 0 ? v + 360.0 : v);
+        }
+        return out;
+      };
+      Json footprints = Json::array();
+      int restricted = 0;
+      for (const Json& fp : model["footprints"].items()) {
+        const std::string& reference = fp["reference"].asString();
+        const Json* list = byReference.isObject() ? byReference.find(reference) : nullptr;
+        if (list == nullptr && allAngles.isArray()) list = &allAngles;
+        if (list == nullptr || !list->isArray() || fp["locked"].asBool() ||
+            reference.rfind(kZoneEdgePrefix, 0) == 0) {
+          footprints.push(fp);
+          continue;
+        }
+        Json angles = normalized(*list);
+        bool current = false;
+        for (const Json& a : angles.items()) {
+          double d = std::fabs(a.asNumber() - fp["angle_deg"].asNumber());
+          if (d < 0.5 || d > 359.5) current = true;
+        }
+        if (!current) {
+          warnings.push(reference + " is at " + std::to_string(static_cast<int>(fp["angle_deg"].asNumber())) +
+                        " degrees, outside its allowed angles: it stays there until a rotation move takes it into the "
+                        "set, and no move takes it out again.");
+        }
+        Json copy = fp;
+        copy.set("allowed_angles_deg", angles);
+        footprints.push(copy);
+        restricted++;
+      }
+      model.set("footprints", footprints);
+      summary.set("restrictedOrientations", restricted);
+    }
     summary.set("design", designName);
     summary.set("persistence", persistence);
     summary.set("minConnections", minConnections);
@@ -1054,7 +1107,6 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     } else {
       summary.set("model", model);
     }
-    Json warnings = Json::array();
     if (summary["locked"].asNumber() > 0) {
       warnings.push(std::to_string(static_cast<int>(summary["locked"].asNumber())) +
                     " component(s) are position fixed and stay where they are.");
@@ -1064,7 +1116,8 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     Json next = Json::array();
     next.push(action("optimize_placement",
                      "CadMust-Neo: optimize_placement(model_path=" + (out.empty() ? std::string("<model>") : out) +
-                         ", output_path=<placed model>, seed=<n>)."));
+                         ", output_path=<placed model>, seed=<n>, crossing_weight_mm=3) - crossing_weight_mm "
+                         "makes the nets' connection trees cross less (C++ CadMust-Neo)."));
     next.push(action("check_zone_placement", "check_zone_placement(modelPath=<placed model>, expectedRevision=" +
                                                  revision + ") on the same design."));
     return envelope("OK", revision, warnings, Json::array(), next, summary);

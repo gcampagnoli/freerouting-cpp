@@ -232,8 +232,16 @@ inline.
   footprint `FR_EDGE_<n>` with its net. It sits on the outline where the ray from the zone centre
   to the remote end leaves it, so the placer pulls the components the right way.
 - **Nets:** plane nets are excluded.
+- **Orientations:** `allowedAngles` (for example `[0, 180]`) limits the orientations of every
+  moveable footprint. `allowedAnglesByReference` (for example `{"U3": [0, 90]}`) does the same per
+  reference and wins over `allowedAngles`. The limits are written as `allowed_angles_deg`, a key
+  only the C++ CadMust-Neo reads. Its rotation moves stay within the set. A footprint that starts
+  outside its set gets a warning.
 
-Run `optimize_placement` of CadMust-Neo on the model.
+Run `optimize_placement` of CadMust-Neo on the model. With the C++ CadMust-Neo,
+`crossing_weight_mm` (for example 3) adds a cost per crossing between the connection trees of two
+nets. The trees are the minimum spanning trees of the pads, edge pads included. On cm4 zone 7,
+`crossing_weight_mm` 3 cut the crossings from 53 to 19, for 2.6% more HPWL.
 
 **`check_zone_placement`** takes the design (`filePath`, `fileContent` or `jobId`) and the placed
 model (`modelPath` or `model`). It returns:
