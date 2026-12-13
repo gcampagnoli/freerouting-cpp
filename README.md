@@ -152,7 +152,8 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 | `enqueue_job`, `list_jobs` | Jobs of a session. |
 | `upload_job_input_from_local_file`, `upload_job_input_file` | Design of a job: a local path, or Base64 in `data`. |
 | `update_job_settings`, `get_effective_settings` | Java names (`maxPasses`, `jobTimeoutString`, `optimizerSettings.enabled`, ...) or any router setting as a dotted path, e.g. `{"autorouter.zoned": true}`. |
-| `start_job`, `cancel_job`, `get_job_details` | Routing runs in the background; poll every 2-5 s. |
+| `list_router_settings` | C++ only: every router setting (112): path, CLI form, type, default and meaning; `filter`, `group`; with a design (`filePath`, `jobId`, `settings`) also the value that applies to it. |
+| `start_job`, `cancel_job`, `get_job_details` | Routing runs in the background; poll every 2-5 s. `enqueue_job` and `start_job` also take `settings`. |
 | `download_job_output_to_local_file`, `download_job_output_file` | Routed SES: to a local path, or Base64. |
 | `get_job_drc_summary` | Clearance violations and unrouted connections. |
 | `get_job_drc_report` | KiCad DRC JSON (clearance violations, unconnected items, dangling tracks and vias, in mm); `compact` for totals and samples. |
@@ -174,6 +175,21 @@ routing log, each with:
 - `localConnections` and `backbones`;
 - the airline length;
 - the number of nets, and with `includeNets` their names.
+
+### Router settings on the fly (C++ only)
+
+Every router setting can be given per call, on top of the defaults and the DSN:
+
+- `settings` on the tools that read a design (`get_board_zones`, `extract_zone_model`,
+  `check_zone_placement`, `place_route_zone`, `route_zone_placement`), and on `enqueue_job` and
+  `start_job`;
+- `routerSettings` on `autoroute_board`;
+- `update_job_settings` before `start_job`.
+
+The value is a dotted path or a nested object, e.g. `{"autorouter.max_passes": 30,
+"autorouter.prefer_inner_planes": true}`. An unknown setting or a bad value is an error.
+`list_router_settings` lists all of them, with type, default and meaning. With a design, it also
+shows the value that applies to it. On the CLI the same paths are `--router.<path>=<value>`.
 
 ### Revisions, answer envelope and coordinates (C++ only)
 

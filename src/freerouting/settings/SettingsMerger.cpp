@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -193,7 +194,62 @@ struct Field {
   /// Leaf setter (value) or nested descent (path, next index, value).
   std::function<void(T&, const Path&, size_t, const std::string&)> apply;
   bool nested;
+  /// Lists the leaves (path, type, value of obj; obj may be null).
+  std::function<void(const T*, const std::string&, std::vector<SettingEntry>&)> walk;
 };
+
+// ---- reading the values back (listSettings) ----
+std::string settingTypeName(const std::optional<bool>*) { return "boolean"; }
+std::string settingTypeName(const std::optional<int>*) { return "integer"; }
+std::string settingTypeName(const std::optional<long long>*) { return "integer"; }
+std::string settingTypeName(const std::optional<double>*) { return "number"; }
+std::string settingTypeName(const std::optional<float>*) { return "number"; }
+std::string settingTypeName(const std::optional<std::string>*) { return "string"; }
+std::string settingTypeName(const std::optional<std::vector<std::string>>*) { return "list of strings (comma separated)"; }
+std::string settingTypeName(const std::optional<std::vector<double>>*) { return "list of numbers (comma separated)"; }
+std::string settingTypeName(const std::optional<OptimizerPatience>*) { return "enum: BALANCED, PATIENT, EXHAUSTIVE"; }
+std::string settingTypeName(const std::optional<RouterScoringVersion>*) { return "enum: V1_LEGACY, V2_CONTINUOUS"; }
+std::string settingTypeName(const std::optional<OptimizerScoringVersion>*) { return "enum: V1_LEGACY, V2_LOWER_BOUND"; }
+
+std::string settingText(bool v) { return v ? "true" : "false"; }
+std::string settingText(int v) { return std::to_string(v); }
+std::string settingText(long long v) { return std::to_string(v); }
+std::string settingText(double v) {
+  std::ostringstream out;
+  out << v;
+  return out.str();
+}
+std::string settingText(float v) { return settingText(static_cast<double>(v)); }
+std::string settingText(const std::string& v) { return v; }
+std::string settingText(OptimizerPatience v) {
+  return v == OptimizerPatience::BALANCED ? "BALANCED" : v == OptimizerPatience::PATIENT ? "PATIENT" : "EXHAUSTIVE";
+}
+std::string settingText(RouterScoringVersion v) {
+  return v == RouterScoringVersion::V1_LEGACY ? "V1_LEGACY" : "V2_CONTINUOUS";
+}
+std::string settingText(OptimizerScoringVersion v) {
+  return v == OptimizerScoringVersion::V1_LEGACY ? "V1_LEGACY" : "V2_LOWER_BOUND";
+}
+template <typename V>
+std::string settingText(const std::vector<V>& v) {
+  std::string out;
+  for (const V& e : v) out += (out.empty() ? "" : ",") + settingText(e);
+  return out;
+}
+template <typename V>
+std::optional<std::string> settingValue(const std::optional<V>& v) {
+  if (!v) return std::nullopt;
+  return settingText(*v);
+}
+
+template <typename T>
+void walkFields(const T* obj, const std::vector<Field<T>>& fields, const std::string& prefix,
+                std::vector<SettingEntry>& out) {
+  for (const Field<T>& field : fields) {
+    if (!field.walk) continue;
+    field.walk(obj, prefix.empty() ? std::string(field.serialized) : prefix + "." + field.serialized, out);
+  }
+}
 
 template <typename T>
 void applyPath(T& obj, const std::vector<Field<T>>& fields, const Path& path, size_t index, const std::string& value) {
@@ -213,8 +269,14 @@ void applyPath(T& obj, const std::vector<Field<T>>& fields, const Path& path, si
   throw std::invalid_argument("No field found with name or SerializedName: " + segment);
 }
 
-#define LEAF(T, ser, member, conv) \
-  Field<T> { ser, #member, [](T& o, const Path&, size_t, const std::string& v) { o.member = conv(v); }, false }
+#define LEAF(T, ser, member, conv)                                                                   \
+  Field<T> {                                                                                          \
+    ser, #member, [](T& o, const Path&, size_t, const std::string& v) { o.member = conv(v); }, false, \
+        [](const T* o, const std::string& p, std::vector<SettingEntry>& out) {                        \
+          out.push_back(SettingEntry{p, settingTypeName(static_cast<const decltype(T::member)*>(nullptr)), \
+                                     o != nullptr ? settingValue(o->member) : std::nullopt});         \
+        }                                                                                             \
+  }
 
 #define NESTED(T, ser, member, fieldsFn)                                                \
   Field<T> {                                                                            \
@@ -223,7 +285,10 @@ void applyPath(T& obj, const std::vector<Field<T>>& fields, const Path& path, si
           if (!o.member) o.member.emplace();                                            \
           applyPath(*o.member, fieldsFn(), p, i, v);                                    \
         },                                                                              \
-        true                                                                            \
+        true,                                                                           \
+        [](const T* o, const std::string& p, std::vector<SettingEntry>& out) {          \
+          walkFields(o != nullptr && o->member ? &*o->member : nullptr, fieldsFn(), p, out); \
+        }                                                                               \
   }
 
 std::string asString(const std::string& v) { return v; }
@@ -613,4 +678,11 @@ void CliSettings::applyRouterSetting(RouterSettings& settings, const std::string
 }
 
 }  // namespace sources
+
+std::vector<SettingEntry> listSettings(const RouterSettings& settings) {
+  std::vector<SettingEntry> out;
+  sources::walkFields(&settings, sources::routerFields(), "", out);
+  return out;
+}
+
 }  // namespace freerouting::settings

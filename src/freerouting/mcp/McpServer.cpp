@@ -13,7 +13,9 @@
 #include "freerouting/io/specctra/SesWriter.hpp"
 #include "freerouting/logger/FRLogger.hpp"
 #include "freerouting/settings/RouterSettings.hpp"
+#include "freerouting/settings/SettingsCatalog.hpp"
 #include "freerouting/settings/SettingsMerger.hpp"
+#include "freerouting/settings/sources/DefaultSettings.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -477,9 +479,12 @@ Json jobIdProp() { return prop("string", "Unique identifier of the job (from enq
 
 Json settingsProp() {
   return prop("object",
-              "Router settings. Java names: maxPasses, maxThreads, jobTimeoutString (HH:MM:SS), "
-              "optimizerSettings {enabled, maxPasses, maxThreads}; and any router setting as a dotted path or "
-              "nested object, e.g. {\"autorouter.zoned\": true} or {\"router\": {\"fanout\": {\"enabled\": true}}}.");
+              "Router settings for this call, on top of the defaults and the DSN (and of the job's settings "
+              "when jobId is given). Any setting of list_router_settings as a dotted path or a nested object: "
+              "{\"autorouter.max_passes\": 30, \"autorouter.prefer_inner_planes\": true, \"optimizer.enabled\": "
+              "false} or {\"router\": {\"fanout\": {\"enabled\": true}}}. Java names too: maxPasses, maxThreads, "
+              "jobTimeoutString (HH:MM:SS), optimizerSettings {enabled, maxPasses, maxThreads}. An unknown "
+              "setting is an error. Call list_router_settings for every setting, its default and meaning.");
 }
 
 Json toolList() {
@@ -490,9 +495,11 @@ Json toolList() {
   tools.push(tool("list_sessions", "Lists the sessions of this server.", schema({}), rest));
   tools.push(tool("get_session_details", "Details of a session and its jobs.",
                   schema({{"sessionId", prop("string", "Session id.")}}, {"sessionId"}), rest));
-  tools.push(tool("enqueue_job", "Creates a routing job in a session. Returns the jobId.",
+  tools.push(tool("enqueue_job", "Creates a routing job in a session, optionally with its router settings. Returns "
+                  "the jobId.",
                   schema({{"sessionId", prop("string", "Session id (from create_session).")},
-                          {"name", prop("string", "Optional job name.")}},
+                          {"name", prop("string", "Optional job name.")},
+                          {"settings", settingsProp()}},
                          {"sessionId"}),
                   rest));
   tools.push(tool("list_jobs", "Lists the jobs of a session.", schema({{"sessionId", prop("string", "Session id.")}}, {"sessionId"}),
@@ -505,12 +512,14 @@ Json toolList() {
                           {"filename", prop("string", "Optional file name.")}},
                          {"jobId", "data"}),
                   rest));
-  tools.push(tool("update_job_settings", "Overrides router settings of a job before it starts.",
+  tools.push(tool("update_job_settings", "Overrides router settings of a job before it starts (see "
+                  "list_router_settings for all of them).",
                   schema({{"jobId", jobIdProp()}, {"settings", settingsProp()}}, {"jobId", "settings"}), rest));
   tools.push(tool("get_effective_settings", "The setting overrides and timeout of a job.",
                   schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
-  tools.push(tool("start_job", "Starts routing a job in the background. Poll get_job_details every 2-5 seconds.",
-                  schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
+  tools.push(tool("start_job", "Starts routing a job in the background, optionally with more router settings. Poll "
+                  "get_job_details every 2-5 seconds.",
+                  schema({{"jobId", jobIdProp()}, {"settings", settingsProp()}}, {"jobId"}), rest));
   tools.push(tool("cancel_job", "Asks a running job to stop.", schema({{"jobId", jobIdProp()}}, {"jobId"}), rest));
   tools.push(tool("get_job_details",
                   "State of a job (QUEUED, READY_TO_START, RUNNING, COMPLETED, CANCELLED, TIMED_OUT, FAILED), "
@@ -769,7 +778,38 @@ Json toolList() {
                            {"original", zoneRouting},
                            {"comparison", prop("object", "unroutedDelta, viasDelta, traceLengthDeltaMm, better "
                                                          "(placed minus original).")}}))));
-  return tools;
+  tools.push(tool(
+      "list_router_settings",
+      "Every router setting that can be given on the fly (the settings / routerSettings argument of the "
+      "routing and zone tools, update_job_settings, or --router.<path>=<value> on the CLI): path, type, "
+      "default, meaning. With filePath / fileContent / jobId (and settings) it also gives the value that "
+      "applies to that design (defaults < DSN < job settings < settings). Read it before tuning a run.",
+      schema({{"filter", prop("string", "Only paths or descriptions containing this text (case-insensitive), "
+                                        "e.g. fanout, plane, via.")},
+              {"group", prop("string", "Only one group: autorouter, fanout, optimizer, scoring, router_scoring, "
+                                       "optimizer_scoring, board.")},
+              {"filePath", prop("string", "Optional design: show the values that apply to it.")},
+              {"fileContent", prop("string", "Optional DSN text instead of filePath.")},
+              {"jobId", prop("string", "Optional job: its design and its settings.")}}),
+      schema({{"count", prop("integer", "Settings listed.")},
+              {"usage", prop("string", "How to pass them.")},
+              {"settings", prop("array", "{path, cli, group, type, default, value, description}.")}})));
+  // Every tool that reads a design takes router settings for that call.
+  Json withSettings = Json::array();
+  for (Json t : tools.items()) {
+    Json input = t["inputSchema"];
+    Json props = input["properties"];
+    if (props.isObject() && props.find("filePath") != nullptr && props.find("settings") == nullptr &&
+        props.find("routerSettings") == nullptr && t["name"].asString() != "list_router_settings" &&
+        t["name"].asString() != "upload_job_input_from_local_file" &&
+        t["name"].asString() != "download_job_output_to_local_file") {
+      props.set("settings", settingsProp());
+      input.set("properties", props);
+      t.set("inputSchema", input);
+    }
+    withSettings.push(t);
+  }
+  return withSettings;
 }
 
 }  // namespace
@@ -932,7 +972,10 @@ Json McpServer::handleInitialize(const Json& params) {
                         "Freerouting C++ (local). Prefer autoroute_board for one-turn routing. Multi-turn: "
                         "create_session, enqueue_job, upload_job_input_from_local_file, optional update_job_settings, "
                         "start_job, poll get_job_details every 2-5 s, download_job_output_to_local_file. "
-                        "get_board_zones lists the zones of the zoned router."}});
+                        "get_board_zones lists the zones of the zoned router. Every router setting can be given "
+                        "per call: settings on the zone tools, enqueue_job, start_job and update_job_settings, "
+                        "routerSettings on autoroute_board; list_router_settings lists them with defaults and "
+                        "meaning."}});
 }
 
 Json McpServer::handleToolsList() { return Json::object({{"tools", toolList()}}); }
@@ -1194,6 +1237,20 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       designName = std::filesystem::path(path).filename().string();
     }
     if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
+    // Settings of this call, after the job's (later arguments win).
+    if (arg(args, "settings").isObject()) {
+      std::vector<std::string> extra;
+      std::optional<int> unusedTimeout;
+      std::vector<std::string> ignored;
+      translateSettings(arg(args, "settings"), extra, unusedTimeout, ignored);
+      if (!ignored.empty()) throw std::runtime_error("unknown setting: " + ignored.front() + " (see list_router_settings)");
+      try {
+        validateSettings(extra);
+      } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("bad setting: ") + e.what() + " (see list_router_settings)");
+      }
+      settingsArgs.insert(settingsArgs.end(), extra.begin(), extra.end());
+    }
   };
   auto staleAnswer = [&](const std::string& revision, const std::string& designName) -> std::optional<Json> {
     if (std::string expected = argString(args, "expectedRevision"); !expected.empty() && expected != revision) {
@@ -1233,6 +1290,58 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
                                                             : autorouter.zonedMinConnections.value_or(16);
   };
+  if (name == "list_router_settings") {
+    settings::RouterSettings defaults = settings::sources::DefaultSettings::getSettings();
+    std::vector<settings::SettingEntry> base = settings::listSettings(defaults);
+    std::optional<std::vector<settings::SettingEntry>> applied;
+    bool withDesign = !argString(args, "jobId").empty() || arg(args, "fileContent").isString() ||
+                      !argString(args, "filePath").empty();
+    if (withDesign) {
+      std::string bytes;
+      std::string designName;
+      std::vector<std::string> settingsArgs;
+      readDesign(bytes, designName, settingsArgs);
+      settings::SettingsMerger merger;
+      merger.addOrReplaceSource(std::make_shared<settings::sources::DefaultSettingsSource>());
+      std::istringstream dsnStream(bytes);
+      merger.addOrReplaceSource(std::make_shared<settings::sources::DsnFileSettings>(dsnStream, designName));
+      merger.addOrReplaceSource(std::make_shared<settings::sources::CliSettings>(settingsArgs));
+      applied = settings::listSettings(merger.merge());
+    }
+    auto lower = [](std::string text) {
+      for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      return text;
+    };
+    std::string filter = lower(argString(args, "filter"));
+    std::string group = argString(args, "group");
+    Json list = Json::array();
+    for (size_t k = 0; k < base.size(); k++) {
+      const settings::SettingEntry& entry = base[k];
+      std::string description = settings::settingDescription(entry.path);
+      std::string entryGroup = settings::settingGroup(entry.path);
+      if (!group.empty() && group != entryGroup) continue;
+      if (!filter.empty() && lower(entry.path).find(filter) == std::string::npos &&
+          lower(description).find(filter) == std::string::npos) {
+        continue;
+      }
+      Json item = Json::object({{"path", entry.path},
+                                {"cli", "--router." + entry.path + "=<value>"},
+                                {"group", entryGroup},
+                                {"type", entry.type},
+                                {"default", entry.value ? Json(*entry.value) : Json()},
+                                {"description", description}});
+      if (applied && k < applied->size()) {
+        const auto& value = (*applied)[k].value;
+        item.set("value", value ? Json(*value) : Json());
+      }
+      list.push(item);
+    }
+    return Json::object({{"count", static_cast<int>(list.items().size())},
+                         {"usage", "Pass them as settings: {\"<path>\": value} on the routing and zone tools "
+                                   "(routerSettings on autoroute_board), or with update_job_settings before "
+                                   "start_job. default null = unset (the router's own fallback applies)."},
+                         {"settings", list}});
+  }
   if (name == "extract_zone_model") {
     core::RoutingJob routingJob;
     std::string designName;
@@ -1863,6 +1972,24 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     return restResult(200, Json::object({{"id", session->id}, {"host", session->host},
                                          {"createdAt", isoTime(session->createdAt)}, {"jobs", jobs}}));
   }
+  // Router settings given with enqueue_job / start_job: added to the job's (as update_job_settings).
+  auto addJobSettings = [&](McpJob& target) -> std::optional<std::string> {
+    if (!arg(args, "settings").isObject()) return std::nullopt;
+    std::vector<std::string> newArgs;
+    std::optional<int> timeout;
+    std::vector<std::string> ignored;
+    translateSettings(arg(args, "settings"), newArgs, timeout, ignored);
+    if (!ignored.empty()) return "Unknown setting: " + ignored.front() + " (see list_router_settings)";
+    try {
+      validateSettings(newArgs);
+    } catch (const std::exception& e) {
+      return std::string("Invalid setting: ") + e.what() + " (see list_router_settings)";
+    }
+    std::lock_guard<std::mutex> lock(target.mutex);
+    target.settingsArgs.insert(target.settingsArgs.end(), newArgs.begin(), newArgs.end());
+    if (timeout) target.timeoutSeconds = timeout;
+    return std::nullopt;
+  };
   if (name == "enqueue_job") {
     std::string sessionId = argString(args, "sessionId");
     if (sessionId.empty()) sessionId = argString(args, "session_id");
@@ -1878,6 +2005,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     job->sessionId = sessionId;
     job->name = argString(args, "name");
     job->createdAt = Clock::now();
+    if (std::optional<std::string> bad = addJobSettings(*job)) return restError(400, *bad);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       jobs_[job->id] = job;
@@ -1947,6 +2075,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     std::string state = job->getState();
     if (state == "QUEUED") return restError(400, "Upload the input of the job first.");
     if (state != "READY_TO_START") return restError(409, "The job is " + state + ".");
+    if (std::optional<std::string> bad = addJobSettings(*job)) return restError(400, *bad);
     startJob(job);
     return restResult(202, jobJson(*job));
   }

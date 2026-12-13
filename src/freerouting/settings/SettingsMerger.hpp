@@ -19,6 +19,17 @@
 
 namespace freerouting::settings {
 
+/// One settable router setting: its path below "router." (CLI --router.<path>=<value>), its type,
+/// and its value in a settings object (nullopt: not set there).
+struct SettingEntry {
+  std::string path;
+  std::string type;
+  std::optional<std::string> value;
+};
+
+/// Every leaf setting of the CLI table, in table order, with its value in settings.
+std::vector<SettingEntry> listSettings(const RouterSettings& settings);
+
 class SettingsSource {
  public:
   virtual ~SettingsSource() = default;
