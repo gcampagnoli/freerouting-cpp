@@ -126,6 +126,19 @@ struct ZonePlaceOptions {
   bool keepConnectors = true;  // connectors (J, P, CN, X, CON, USB...) stay where they are
   bool focused = true;         // after a part, route only its nets; the rest stays fixed
   int finalPasses = 0;         // full passes at the end; 0 = the job's setting
+  double finalShare = 0.25;    // share of the budget kept for the final routing
+  /// Time budget from the benchmarks: timeoutFactor x secondsPerPart x moveable parts (zones 7, 10,
+  /// 19 and 4 took 8.7 to 24 s a part, median 12.5). 0 = the job's timeout only; the job's timeout
+  /// still caps it.
+  double secondsPerPart = 12.5;
+  double timeoutFactor = 2.0;
+  /// Out of time while placing: stop and give the zone back (true), the parts left unplaced at their
+  /// places and the job board unchanged; else (false) the rest is put down without routing.
+  bool stopOnTimeout = true;
+  /// Nets (names) that must arrive: parts on them go first, a candidate leaving fewer of them open
+  /// wins, and their placed pins keep reserveMm free around them (0 = room for a via).
+  std::vector<std::string> priorityNets;
+  double reserveMm = 0;
 };
 
 /// A component placed by placeAndRouteZone (board units, Specctra rotation).
@@ -139,6 +152,7 @@ struct ZonePlacedPart {
   int openAfter = 0;   // open connections of the zone after its routing
   bool routed = true;  // false: placed without routing (time out)
   int order = 0;
+  double targetDistanceMm = 0;  // from the mean of its placed ends to where it went
 };
 
 struct ZonePlaceResult {
@@ -154,11 +168,17 @@ struct ZonePlaceResult {
   int vias = 0;
   double traceLengthMm = 0;
   double seconds = 0;
-  int poseMismatches = 0;
-  /// Wiring copied onto the job board, with the parts at their new poses.
+  int poseMismatches = 0;      // self check: pins not where the placement predicted them
   int finalOpenBefore = 0;     // open connections before the final full routing
+  bool finalKept = false;      // the final routing left fewer open and was kept
+  /// Wiring copied onto the job board, with the parts at their new poses.
   int mergedTraces = 0;
-  int mergedVias = 0;  // self check: pins not where the placement predicted them
+  int mergedVias = 0;
+  std::vector<ZoneRouteResult::Open> open;  // as ZoneRouteResult
+  double budgetSeconds = 0;    // the time given (the budget from secondsPerPart, or the job's)
+  bool timedOut = false;       // stopped: the zone goes back to the caller, nothing merged
+  std::vector<std::string> unplaced;  // parts not placed when it stopped
+  int priorityOpen = 0;        // open connections of the priority nets at the end
 };
 
 /// Constructive placement of one rectangle (board units), routed piece by piece on a zone copy of the

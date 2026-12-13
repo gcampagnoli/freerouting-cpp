@@ -678,10 +678,28 @@ Json toolList() {
               {"focused", prop("boolean", "After each part route only its nets, with the copper of the "
                                           "other nets fixed (default true); false routes the whole zone.")},
               {"finalPasses", prop("integer", "Passes of the last full routing (default: the job's).")},
+              {"finalShare", prop("number", "Share of timeoutSeconds kept for the last full routing (default "
+                                            "0.25); it is kept only when it leaves fewer connections open.")},
               {"keepConnectors", prop("boolean", "Connectors (references J, P, CN, X, CON, USB) keep their "
                                                  "place (default true).")},
-              {"timeoutSeconds", prop("number", "Budget in seconds (default 600); later parts are placed "
-                                                "without routing.")},
+              {"timeoutSeconds", prop("number", "Hard cap in seconds (default none: the budget from "
+                                                "secondsPerPart; 600 when secondsPerPart is 0).")},
+              {"secondsPerPart", prop("number", "Budget = timeoutFactor x secondsPerPart x moveable parts (default "
+                                                "12.5 s, the median of the benchmarks; 0 = timeoutSeconds only).")},
+              {"timeoutFactor", prop("number", "Margin on the benchmark time (default 2).")},
+              {"stopOnTimeout", prop("boolean", "Out of time: stop and give the zone back with a diagnosis, nothing "
+                                                "written into the board (default true); false puts the rest "
+                                                "down without routing.")},
+              {"priorityNets", Json::object({{"type", "array"}, {"items", Json::object({{"type", "string"}})},
+                                             {"description", "Nets that must arrive (e.g. the ones left open by "
+                                                             "an earlier run): their parts go first, a spot "
+                                                             "leaving fewer of them open wins, and room is kept "
+                                                             "around their pins."}})},
+              {"reserveMm", prop("number", "Half size of the room kept around a priority pin (default: a via).")},
+              {"growMm", prop("number", "Grow the zone rectangle on every side (it takes in the parts there).")},
+              {"rectMm", Json::object({{"type", "array"}, {"items", Json::object({{"type", "number"}})},
+                                       {"description", "Zone rectangle [x0, y0, x1, y1] in KiCad mm, instead of "
+                                                       "the zone's (the parts inside are placed)."}})},
               {"outputPath", prop("string", "Write the placed model here; without it the model is inline.")},
               {"outputSesPath", prop("string", "Write a Specctra session here: the whole board with the zone parts "
                                                "at their new places and the zone routed as the placer routed it "
@@ -1270,6 +1288,19 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     Json summary;
     Json model = buildZoneModel(*routingJob.board, zone, zoneId, fill, 0.0, summary);
     ZoneRect rect = zoneModelRect(*routingJob.board, model);
+    const double upmRect = routingJob.board->communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+    if (arg(args, "rectMm").isArray()) {
+      const auto& r = arg(args, "rectMm").items();
+      if (r.size() != 4) throw std::runtime_error("rectMm takes [x0, y0, x1, y1]");
+      double ax = r[0].asNumber() * upmRect, bx = r[2].asNumber() * upmRect;
+      double ay = -r[1].asNumber() * upmRect, by = -r[3].asNumber() * upmRect;
+      rect.x0 = std::min(ax, bx), rect.x1 = std::max(ax, bx);
+      rect.y0 = std::min(ay, by), rect.y1 = std::max(ay, by);
+    }
+    if (arg(args, "growMm").isNumber()) {
+      double grow = arg(args, "growMm").asNumber() * upmRect;
+      rect.x0 -= grow, rect.y0 -= grow, rect.x1 += grow, rect.y1 += grow;
+    }
     autoroute::zoned::ZonePlaceOptions options;
     auto number = [&](const char* key, double& field) {
       if (arg(args, key).isNumber()) field = arg(args, key).asNumber();
@@ -1283,11 +1314,23 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     integer("candidates", options.candidates);
     integer("passesPerPart", options.passesPerPart);
     integer("finalPasses", options.finalPasses);
+    number("finalShare", options.finalShare);
     if (arg(args, "keepConnectors").isBool()) options.keepConnectors = arg(args, "keepConnectors").asBool();
     if (arg(args, "focused").isBool()) options.focused = arg(args, "focused").asBool();
-    double timeout = arg(args, "timeoutSeconds").isNumber() ? arg(args, "timeoutSeconds").asNumber() : 600.0;
-    routingJob.timeoutAt =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout * 1000));
+    number("secondsPerPart", options.secondsPerPart);
+    number("timeoutFactor", options.timeoutFactor);
+    number("reserveMm", options.reserveMm);
+    if (arg(args, "stopOnTimeout").isBool()) options.stopOnTimeout = arg(args, "stopOnTimeout").asBool();
+    if (arg(args, "priorityNets").isArray()) {
+      for (const Json& net : arg(args, "priorityNets").items()) {
+        if (net.isString()) options.priorityNets.push_back(net.asString());
+      }
+    }
+    if (arg(args, "timeoutSeconds").isNumber() || options.secondsPerPart <= 0) {
+      double timeout = arg(args, "timeoutSeconds").isNumber() ? arg(args, "timeoutSeconds").asNumber() : 600.0;
+      routingJob.timeoutAt =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout * 1000));
+    }
     const double upm = routingJob.board->communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
     autoroute::zoned::ZonePlaceResult placed =
         autoroute::zoned::placeAndRouteZone(routingJob, rect.x0, rect.y0, rect.x1, rect.y1, options);
@@ -1323,6 +1366,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                {"turnedByDeg", part.turnedBy},
                                {"tries", part.tries},
                                {"openAfter", part.openAfter},
+                               {"targetDistanceMm", part.targetDistanceMm},
                                {"routed", part.routed}}));
     }
     model.set("footprints", footprints);
@@ -1341,10 +1385,80 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
                                 {"seconds", placed.seconds},
                                 {"poseMismatches", placed.poseMismatches},
                                 {"parts", parts}});
+    result.set("rectMm", Json::array({Json(rect.x0 / upm), Json(-rect.y1 / upm), Json(rect.x1 / upm),
+                                      Json(-rect.y0 / upm)}));
+    result.set("budgetSeconds", placed.budgetSeconds);
+    result.set("timedOut", placed.timedOut);
+    {
+      Json unplaced = Json::array();
+      for (const auto& name : placed.unplaced) unplaced.push(Json(name));
+      result.set("unplaced", unplaced);
+    }
+    result.set("priorityOpen", placed.priorityOpen);
+    // ---- for the controller: where it went wrong, and what to change in the next run ----
+    {
+      std::map<std::string, int> byNet;
+      for (const auto& o : placed.open) byNet[o.net]++;
+      Json openByNet = Json::object();
+      std::vector<std::string> suggested;
+      for (const auto& [net, count] : byNet) {
+        openByNet.set(net, count);
+        suggested.push_back(net);
+      }
+      std::sort(suggested.begin(), suggested.end(),
+                [&](const std::string& a, const std::string& b) { return byNet[a] > byNet[b]; });
+      Json hotspots = Json::array();
+      int before = placed.parts.empty() ? 0 : placed.parts.front().openAfter;
+      for (size_t k = 0; k < placed.parts.size(); k++) {
+        const auto& part = placed.parts[k];
+        int jump = k == 0 ? 0 : part.openAfter - before;
+        before = part.openAfter;
+        if (jump > 0 || part.targetDistanceMm > 5.0) {
+          hotspots.push(Json::object({{"reference", part.name},
+                                      {"order", part.order},
+                                      {"openAdded", jump},
+                                      {"targetDistanceMm", part.targetDistanceMm}}));
+        }
+      }
+      Json nets = Json::array();
+      for (const auto& net : suggested) nets.push(Json(net));
+      Json advice = Json::array();
+      if (placed.timedOut) {
+        advice.push(Json("Out of time with " + std::to_string(placed.unplaced.size()) +
+                         " part(s) unplaced: split the zone (rectMm), or give the open nets as priorityNets."));
+      }
+      if (!suggested.empty()) {
+        advice.push(Json("Open nets: run again with priorityNets (most open first) so their parts go first and "
+                         "room is kept for their vias."));
+      }
+      int farParts = 0;
+      for (const auto& part : placed.parts) farParts += part.targetDistanceMm > 5.0 ? 1 : 0;
+      if (farParts > 0) {
+        advice.push(Json(std::to_string(farParts) + " part(s) went more than 5 mm from their target: the zone is "
+                         "crowded; growMm or a larger rectMm gives them room."));
+      }
+      result.set("controller", Json::object({{"openByNet", openByNet},
+                                              {"suggestedPriorityNets", nets},
+                                              {"hotspots", hotspots},
+                                              {"advice", advice}}));
+    }
     result.set("finalOpenBefore", placed.finalOpenBefore);
+    result.set("finalKept", placed.finalKept);
+    {
+      Json openList = Json::array();
+      for (const auto& o : placed.open) {
+        openList.push(Json::object({{"net", o.net},
+                                    {"from", o.from},
+                                    {"to", o.to},
+                                    {"fromMm", Json::array({Json(o.x0 / upm), Json(-o.y0 / upm)})},
+                                    {"toMm", Json::array({Json(o.x1 / upm), Json(-o.y1 / upm)})},
+                                    {"lengthMm", std::hypot(o.x1 - o.x0, o.y1 - o.y0) / upm}}));
+      }
+      result.set("open", openList);
+    }
     result.set("mergedTraces", placed.mergedTraces);
     result.set("mergedVias", placed.mergedVias);
-    if (std::string ses = argString(args, "outputSesPath"); !ses.empty()) {
+    if (std::string ses = argString(args, "outputSesPath"); !ses.empty() && !placed.timedOut) {
       std::ostringstream text;
       io::specctra::SesWriter::write(*routingJob.board, text, routingJob.name.empty() ? designName : routingJob.name);
       writeFile(ses, text.str());
@@ -1368,6 +1482,13 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       warnings.push(std::to_string(placed.poseMismatches) + " pin(s) not where the placement predicted them.");
     }
     if (!placed.ok) violations.push(Json::object({{"type", "placement_failed"}, {"error", placed.error}}));
+    if (placed.timedOut) {
+      violations.push(Json::object({{"type", "zone_timeout"},
+                                    {"budgetSeconds", placed.budgetSeconds},
+                                    {"unplaced", static_cast<int>(placed.unplaced.size())}}));
+      next.push(action("place_route_zone", "place_route_zone again with the zone changed (rectMm, growMm) and "
+                                           "priorityNets from controller.suggestedPriorityNets."));
+    }
     if (placed.unroutedAfter > 0) {
       violations.push(Json::object({{"type", "unrouted"}, {"count", placed.unroutedAfter}}));
     }

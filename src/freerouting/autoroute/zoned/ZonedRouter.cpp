@@ -911,6 +911,30 @@ struct RectTask {
   bool prepared = false;
 };
 
+std::vector<ZoneRouteResult::Open> listOpen(const ZoneTask& task, RoutingBoard& copy) {
+  std::vector<ZoneRouteResult::Open> open;
+  auto describe = [&](Item* item) -> std::string {
+    if (auto* pin = dynamic_cast<board::model::items::Pin*>(item)) {
+      return pin->componentName().value_or("?") + "-" + pin->name().value_or("?");
+    }
+    if (dynamic_cast<Via*>(item) != nullptr) return task.stubIds.count(item->getId()) > 0 ? "stub" : "via";
+    return "trace";
+  };
+  for (int net = task.firstNewNet; net <= copy.rules->nets.maxNetNumber() && open.size() < 200; net++) {
+    std::vector<Item*> items = copy.getConnectableItems(net);
+    if (items.size() < 2) continue;
+    drc::NetIncompletes incompletes(net, items, copy);
+    for (const drc::AirLine& line : incompletes.getIncompletes()) {
+      std::string name = line.net != nullptr ? line.net->name : std::to_string(net);
+      size_t cut = name.rfind("~zone");
+      if (cut != std::string::npos) name = name.substr(0, cut);
+      open.push_back(ZoneRouteResult::Open{name, describe(line.fromItem), describe(line.toItem), line.fromCorner.x,
+                                           line.fromCorner.y, line.toCorner.x, line.toCorner.y});
+    }
+  }
+  return open;
+}
+
 RectTask makeRectTask(core::RoutingJob& job, const Box& box, bool ripUp) {
   RectTask rt;
   RoutingBoard& board = *job.board;
@@ -1009,28 +1033,7 @@ ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, doubl
   result.routeSeconds = task.seconds;
   if (task.ok) {
     countRouting(task, rt.unitsPerMm, result.traces, result.vias, result.traceLengthMm);
-    RoutingBoard& copy = *task.board;
-    auto describe = [&](Item* item) -> std::string {
-      if (auto* pin = dynamic_cast<board::model::items::Pin*>(item)) {
-        std::string component = pin->componentName().value_or("?");
-        return component + "-" + pin->name().value_or("?");
-      }
-      if (dynamic_cast<Via*>(item) != nullptr) return task.stubIds.count(item->getId()) > 0 ? "stub" : "via";
-      return "trace";
-    };
-    for (int net = task.firstNewNet; net <= copy.rules->nets.maxNetNumber() && result.open.size() < 200; net++) {
-      std::vector<Item*> items = copy.getConnectableItems(net);
-      if (items.size() < 2) continue;
-      drc::NetIncompletes incompletes(net, items, copy);
-      for (const drc::AirLine& line : incompletes.getIncompletes()) {
-        std::string name = line.net != nullptr ? line.net->name : std::to_string(net);
-        size_t cut = name.rfind("~zone");
-        if (cut != std::string::npos) name = name.substr(0, cut);
-        result.open.push_back(ZoneRouteResult::Open{name, describe(line.fromItem), describe(line.toItem),
-                                                    line.fromCorner.x, line.fromCorner.y, line.toCorner.x,
-                                                    line.toCorner.y});
-      }
-    }
+    result.open = listOpen(task, *task.board);
   }
   return result;
 }
@@ -1135,16 +1138,17 @@ bool isConnector(const std::string& name) {
 /// fixed copper can still be ripped up); everything goes back afterwards.
 int routeNets(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard>& board,
               const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet,
-              const std::set<int>& nets);
+              const std::set<int>& nets, std::optional<std::chrono::steady_clock::time_point> until);
 
 int routeOnce(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard>& board,
-              const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet) {
+              const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet,
+              std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
   core::RoutingJob zoneJob;
   zoneJob.name = parent.name;
   zoneJob.shortName = parent.shortName + "/place";
   zoneJob.board = board;
   zoneJob.routerSettings = routerSettings;
-  zoneJob.timeoutAt = parent.timeoutAt;
+  zoneJob.timeoutAt = until.has_value() ? until : parent.timeoutAt;
   zoneJob.state = core::RoutingJobState::RUNNING;
   pipeline::BatchAutorouter autorouter(zoneJob);
   autorouter.runBatchLoop();
@@ -1153,7 +1157,7 @@ int routeOnce(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard
 
 int routeNets(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard>& board,
               const std::shared_ptr<settings::RouterSettings>& routerSettings, int firstNewNet,
-              const std::set<int>& nets) {
+              const std::set<int>& nets, std::optional<std::chrono::steady_clock::time_point> until) {
   const int last = board->rules->nets.maxNetNumber();
   std::vector<rules::Net*> ignored;
   for (int net = firstNewNet; net <= last; net++) {
@@ -1172,7 +1176,7 @@ int routeNets(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard
   };
   for (Trace* trace : board->getTraces()) freeze(trace);
   for (Via* via : board->getVias()) freeze(via);
-  int open = routeOnce(parent, board, routerSettings, firstNewNet);
+  int open = routeOnce(parent, board, routerSettings, firstNewNet, until);
   for (rules::Net* net : ignored) net->setIgnoredByAutorouter(false);
   // Zone nets have no system fixed copper of their own, so a sweep restores them.
   for (Trace* trace : board->getTraces()) {
@@ -1256,6 +1260,36 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     result.ok = true;
     return result;
   }
+  // ---- the time budget: timeoutFactor x secondsPerPart a part, capped by the job's timeout ----
+  if (options.secondsPerPart > 0) {
+    auto until = started + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(
+                               options.timeoutFactor * options.secondsPerPart * static_cast<double>(parts.size())));
+    if (!job.timeoutAt.has_value() || until < *job.timeoutAt) job.timeoutAt = until;
+  }
+  if (job.timeoutAt.has_value()) result.budgetSeconds = std::chrono::duration<double>(*job.timeoutAt - started).count();
+
+  // ---- the priority nets (zone net numbers) and their open connections ----
+  std::set<int> priority;
+  for (int net = task.firstNewNet; net <= current->rules->nets.maxNetNumber(); net++) {
+    rules::Net* zoneNet = current->rules->nets.get(net);
+    if (zoneNet == nullptr) continue;
+    std::string name = zoneNet->name;
+    size_t cut = name.rfind("~zone");
+    if (cut != std::string::npos) name = name.substr(0, cut);
+    for (const std::string& wanted : options.priorityNets) {
+      if (wanted == name) priority.insert(net);
+    }
+  }
+  auto priorityOpen = [&](RoutingBoard& b) {
+    int count = 0;
+    for (int net : priority) {
+      std::vector<Item*> items = b.getConnectableItems(net);
+      if (items.size() < 2) continue;
+      drc::NetIncompletes incompletes(net, items, b);
+      count += static_cast<int>(incompletes.getIncompletes().size());
+    }
+    return count;
+  };
 
   // ---- lift them: far from the board, nets of their pins taken away ----
   const geometry::planar::IntBox& boardBox = *current->getBoundingBox();
@@ -1270,7 +1304,44 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
 
   // ---- fixed obstacles and fixed ends inside the rectangle ----
   std::vector<Obstacle> obstacles;
+  // SMD pins by side: a pin over a pin of the other side leaves no room for the via between them.
+  struct SidePin {
+    FloatPoint at;
+    bool front;
+  };
+  std::vector<SidePin> sidePins;
+  double viaGap = 2 * rt.pitch;
+  for (int net = task.firstNewNet; net <= current->rules->nets.maxNetNumber(); net++) {
+    rules::Net* zoneNet = current->rules->nets.get(net);
+    rules::NetClass* netClass = zoneNet != nullptr ? zoneNet->getNetClass() : nullptr;
+    if (netClass == nullptr || netClass->getViaRule() == nullptr || netClass->getViaRule()->viaCount() == 0) continue;
+    const rules::ViaInfoPtr& viaInfo = netClass->getViaRule()->getVia(0);
+    core::library::Padstack* padstack = viaInfo->getPadstack();
+    geometry::planar::ConvexShapePtr viaShape = padstack->getShape(padstack->fromLayer());
+    if (viaShape == nullptr) continue;
+    double diameter = std::max(viaShape->boundingBox()->width(), viaShape->boundingBox()->height());
+    // A via between the two pads: its diameter and a clearance on each side, beyond the pad halves
+    // (taken as one pitch together).
+    viaGap = diameter + 2 * (rt.pitch - 2.0 * current->rules->getDefaultTraceHalfWidth(0)) + rt.pitch;
+    break;
+  }
+  // Around a pin of a priority net: free room (both sides) for its via and its way out.
+  const double reserve = options.reserveMm > 0 ? options.reserveMm * upm : 0.5 * viaGap;
+  auto reserveBox = [&](const FloatPoint& p) { return Box{p.x - reserve, p.y - reserve, p.x + reserve, p.y + reserve}; };
+  auto pinGapOk = [&](const PartGeometry& g, const FloatPoint& at, int quarter) {
+    if (g.through) return true;
+    for (const FloatPoint& offset : g.pinOffsets) {
+      FloatPoint q = turn(offset, quarter);
+      FloatPoint p(at.x + q.x, at.y + q.y);
+      for (const SidePin& other : sidePins) {
+        if (other.front == g.front) continue;
+        if (std::fabs(other.at.x - p.x) < viaGap && std::fabs(other.at.y - p.y) < viaGap) return false;
+      }
+    }
+    return true;
+  };
   std::map<int, std::vector<FloatPoint>> ends;  // zone net -> placed pins and stub vias
+  std::vector<Obstacle> reserved;               // room kept around the pins of priority nets
   std::set<int> liftedComponents;
   for (const PartGeometry& g : parts) liftedComponents.insert(g.componentId);
   for (Component* component : current->components.getAll()) {
@@ -1291,13 +1362,18 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
       if (auto* pin = dynamic_cast<Pin*>(item)) {
         core::library::Padstack* padstack = pin->getPadstack();
         if (padstack != nullptr && padstack->fromLayer() != padstack->toLayer()) through = true;
+        else sidePins.push_back(SidePin{pin->getCenter()->toFloat(), component->placedOnFront()});
         if (pin->netCount() > 0 && pin->getNetNumber(0) >= task.firstNewNet) {
           ends[pin->getNetNumber(0)].push_back(pin->getCenter()->toFloat());
+          if (priority.count(pin->getNetNumber(0)) > 0) {
+            reserved.push_back(Obstacle{reserveBox(pin->getCenter()->toFloat()), true, true});
+          }
         }
       }
     }
     if (any) obstacles.push_back(Obstacle{body, component->placedOnFront(), through});
   }
+  obstacles.insert(obstacles.end(), reserved.begin(), reserved.end());
   for (int id : task.stubIds) {
     Item* via = current->getItem(id);
     if (via == nullptr || via->netCount() == 0) continue;
@@ -1323,8 +1399,15 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     }
     return score;
   };
+  // The parts are placed and routed until placeUntil; the rest of the budget is the final routing's.
+  std::optional<std::chrono::steady_clock::time_point> placeUntil = job.timeoutAt;
+  if (job.timeoutAt.has_value() && options.finalShare > 0) {
+    auto budget = *job.timeoutAt - started;
+    placeUntil = started + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                               budget * (1.0 - std::min(0.9, options.finalShare)));
+  }
   auto deadlinePassed = [&]() {
-    return job.timeoutAt.has_value() && std::chrono::steady_clock::now() >= *job.timeoutAt;
+    return placeUntil.has_value() && std::chrono::steady_clock::now() >= *placeUntil;
   };
 
   // Places part g at a pose on board b: back on the board, its pins get their nets again.
@@ -1338,15 +1421,23 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
   auto settle = [&](const PartGeometry& g, const Candidate& c) {
     Box body = turnedBox(g, c.at, c.quarter);
     obstacles.push_back(Obstacle{body, g.front, g.through});
+    for (size_t k = 0; k < g.pinIds.size() && !g.through; k++) {
+      FloatPoint p = turn(g.pinOffsets[k], c.quarter);
+      sidePins.push_back(SidePin{FloatPoint(c.at.x + p.x, c.at.y + p.y), g.front});
+    }
     for (size_t k = 0; k < g.pinIds.size(); k++) {
       if (g.pinNets[k] == 0) continue;
       FloatPoint p = turn(g.pinOffsets[k], c.quarter);
       ends[g.pinNets[k]].push_back(FloatPoint(c.at.x + p.x, c.at.y + p.y));
+      if (priority.count(g.pinNets[k]) > 0) {
+        obstacles.push_back(Obstacle{reserveBox(FloatPoint(c.at.x + p.x, c.at.y + p.y)), true, true});
+      }
     }
   };
 
   std::vector<bool> placed(parts.size(), false);
   int open = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
+  int openPriority = 0;
   int order = 0;
 
   // ---- the anchor: most signal pins, at its place, turned towards its fixed ends ----
@@ -1358,16 +1449,24 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     size_t i = anchor;
     if (step0 > 0) {
       // Next: the unplaced part with most pins on nets that already have a placed end.
+      // A part with a priority net among those goes first.
       int bestShared = -1;
+      int bestUrgent = -1;
       i = parts.size();
       for (size_t k = 0; k < parts.size(); k++) {
         if (placed[k]) continue;
         int shared = 0;
+        int urgent = 0;
         for (int net : parts[k].pinNets) {
           auto it = ends.find(net);
-          if (net != 0 && it != ends.end() && !it->second.empty()) shared++;
+          if (net != 0 && it != ends.end() && !it->second.empty()) {
+            shared++;
+            if (priority.count(net) > 0) urgent = 1;
+          }
         }
-        if (shared > bestShared || (shared == bestShared && parts[k].signalPins > parts[i].signalPins)) {
+        if (urgent > bestUrgent || (urgent == bestUrgent && shared > bestShared) ||
+            (urgent == bestUrgent && shared == bestShared && parts[k].signalPins > parts[i].signalPins)) {
+          bestUrgent = urgent;
           bestShared = shared;
           i = k;
         }
@@ -1376,6 +1475,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     const PartGeometry& g = parts[i];
     // Candidates: the anchor only turns; the others take the free spots nearest their ends.
     std::vector<Candidate> candidates;
+    FloatPoint target = g.origin;
     if (step0 == 0) {
       for (int q = 0; q < 4; q++) {
         int connected = 0;
@@ -1394,7 +1494,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
         if (net == 0 || it == ends.end()) continue;
         for (const FloatPoint& e : it->second) tx += e.x, ty += e.y, n++;
       }
-      FloatPoint target = n > 0 ? FloatPoint(tx / n, ty / n) : g.origin;
+      if (n > 0) target = FloatPoint(tx / n, ty / n);
       std::vector<Candidate> all;
       for (double dy = -radius; dy <= radius; dy += step) {
         for (double dx = -radius; dx <= radius; dx += step) {
@@ -1403,6 +1503,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
             Box body = turnedBox(g, at, q);
             if (body.x0 < box.x0 || body.y0 < box.y0 || body.x1 > box.x1 || body.y1 > box.y1) continue;
             if (clashes(obstacles, body, g.front, g.through, spacing)) continue;
+            if (!pinGapOk(g, at, q)) continue;
             int connected = 0;
             double score = pinScore(g, at, q, connected);
             if (connected == 0) score = std::fabs(at.x - g.origin.x) + std::fabs(at.y - g.origin.y);
@@ -1430,6 +1531,14 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     ZonePlacedPart out;
     out.name = g.name;
     out.order = ++order;
+    if (deadlinePassed() && options.stopOnTimeout) {
+      // Out of time: the zone goes back to the caller with what is known so far.
+      result.timedOut = true;
+      for (size_t k = 0; k < parts.size(); k++) {
+        if (!placed[k]) result.unplaced.push_back(parts[k].name);
+      }
+      break;
+    }
     if (deadlinePassed()) {
       putDown(*current, g, candidates.front());
       settle(g, candidates.front());
@@ -1441,6 +1550,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     }
     std::shared_ptr<RoutingBoard> best;
     int bestOpen = std::numeric_limits<int>::max();
+    int bestPriority = std::numeric_limits<int>::max();
     size_t bestIndex = 0;
     for (size_t c = 0; c < candidates.size(); c++) {
       std::shared_ptr<RoutingBoard> trial = candidates.size() == 1 ? current : current->deepCopy();
@@ -1449,19 +1559,24 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
       for (int net : g.pinNets) {
         if (net != 0) partNets.insert(net);
       }
-      int trialOpen = options.focused ? routeNets(job, trial, routerSettings, task.firstNewNet, partNets)
-                                      : routeOnce(job, trial, routerSettings, task.firstNewNet);
+      int trialOpen = options.focused
+                          ? routeNets(job, trial, routerSettings, task.firstNewNet, partNets, placeUntil)
+                          : routeOnce(job, trial, routerSettings, task.firstNewNet, placeUntil);
       result.routerRuns++;
       out.tries++;
-      if (trialOpen < bestOpen) {
+      int trialPriority = priority.empty() ? 0 : priorityOpen(*trial);
+      if (trialPriority < bestPriority || (trialPriority == bestPriority && trialOpen < bestOpen)) {
+        bestPriority = trialPriority;
         bestOpen = trialOpen;
         best = trial;
         bestIndex = c;
       }
-      if (trialOpen <= open || deadlinePassed()) break;  // nothing new left open
+      if ((trialOpen <= open && trialPriority <= openPriority) || deadlinePassed()) break;  // nothing new open
     }
     current = best;
     open = bestOpen;
+    openPriority = bestPriority;
+    out.targetDistanceMm = std::hypot(candidates[bestIndex].at.x - target.x, candidates[bestIndex].at.y - target.y) / upm;
     settle(g, candidates[bestIndex]);
     out.turnedBy = 90 * candidates[bestIndex].quarter;
     out.openAfter = open;
@@ -1472,17 +1587,29 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
 
   // ---- a last full routing of everything still open ----
   result.finalOpenBefore = open;
-  if (open > 0 && !deadlinePassed()) {
+  bool timeLeft = !job.timeoutAt.has_value() || std::chrono::steady_clock::now() < *job.timeoutAt;
+  if (open > 0 && timeLeft && !result.timedOut) {
     auto finalSettings = std::make_shared<settings::RouterSettings>(task.settings->clone());
     if (options.finalPasses > 0) finalSettings->autorouter->maxPasses = options.finalPasses;
-    routeOnce(job, current, finalSettings, task.firstNewNet);
+    // On a copy: an interrupted rip-up can leave more open than before; then the copy goes.
+    std::shared_ptr<RoutingBoard> trial = current->deepCopy();
+    int finalOpen = routeOnce(job, trial, finalSettings, task.firstNewNet);
     result.routerRuns++;
+    int finalPriority = priority.empty() ? 0 : priorityOpen(*trial);
+    if (finalPriority < openPriority || (finalPriority == openPriority && finalOpen < open)) {
+      current = trial;
+      open = finalOpen;
+      openPriority = finalPriority;
+      result.finalKept = true;
+    }
   }
 
   // ---- result: the poses, and a self check of the pins ----
   task.board = current;
   current->finishAutoroute();
   result.unroutedAfter = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
+  result.open = listOpen(task, *current);
+  result.priorityOpen = priority.empty() ? 0 : priorityOpen(*current);
   countRouting(task, upm, result.traces, result.vias, result.traceLengthMm);
   for (ZonePlacedPart& out : result.parts) {
     Component* component = current->components.get(out.name);
@@ -1509,6 +1636,12 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
         result.poseMismatches++;
       }
     }
+  }
+  if (result.timedOut) {
+    // The zone was not finished: the job board keeps its parts where they were.
+    result.ok = true;
+    result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return result;
   }
   // ---- back onto the whole board: the new poses and the routing (stub vias stay out) ----
   RoutingBoard& parent = *job.board;
