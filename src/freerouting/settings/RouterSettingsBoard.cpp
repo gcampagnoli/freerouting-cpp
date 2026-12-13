@@ -180,6 +180,7 @@ int copyAutorouter(const AutorouterSettings& s, AutorouterSettings& t) {
   copyScalar(s.zoned, t.zoned, c);
   copyScalar(s.zonedPersistence, t.zonedPersistence, c);
   copyScalar(s.zonedMinConnections, t.zonedMinConnections, c);
+  copyScalar(s.preferInnerPlanes, t.preferInnerPlanes, c);
   return c;
 }
 

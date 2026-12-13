@@ -1,6 +1,8 @@
 #include "freerouting/core/HeadlessSession.hpp"
 
 #include "freerouting/board/facade/RoutingBoard.hpp"
+#include "freerouting/board/model/items/ConductionArea.hpp"
+#include "freerouting/logger/FRLogger.hpp"
 #include "freerouting/core/BoardSettingsApplier.hpp"
 #include "freerouting/core/RoutingJob.hpp"
 #include "freerouting/drc/ClearanceBaseline.hpp"
@@ -11,14 +13,49 @@
 #include "freerouting/settings/SettingsMerger.hpp"
 
 #include <memory>
+#include <set>
+#include <vector>
 #include <sstream>
 
 namespace freerouting::core {
 
 namespace {
 
+/// prefer_inner_planes: the outer-layer conduction areas of the nets that have one on an inner
+/// layer are taken out. A CAD fill on an outer layer is cut into islands by the parts; counted as
+/// one area it leaves pads unconnected in the CAD tool. Without it the pads reach the inner plane
+/// by a via. Returns the areas taken out.
+int dropOuterFillsOfPlaneNets(board::facade::RoutingBoard& board) {
+  using board::model::items::ConductionArea;
+  const int layers = board.getLayerCount();
+  if (layers < 3) return 0;
+  std::set<int> planeNets;
+  std::vector<ConductionArea*> areas;
+  for (auto* item : board.getItems()) {
+    auto* area = dynamic_cast<ConductionArea*>(item);
+    if (area == nullptr || area->netCount() != 1) continue;
+    areas.push_back(area);
+    int layer = area->getLayer();
+    if (layer > 0 && layer < layers - 1) planeNets.insert(area->getNetNumber(0));
+  }
+  int dropped = 0;
+  for (ConductionArea* area : areas) {
+    int layer = area->getLayer();
+    if ((layer == 0 || layer == layers - 1) && planeNets.count(area->getNetNumber(0)) > 0) {
+      board.removeItem(*area);
+      dropped++;
+    }
+  }
+  return dropped;
+}
+
 /// HeadlessRoutingSession.prepareBoardConnectivity (DSN design).
 void prepareBoardConnectivity(board::facade::RoutingBoard& board, const settings::RouterSettings& routerSettings) {
+  if (routerSettings.autorouter && routerSettings.autorouter->preferInnerPlanes.value_or(false)) {
+    int dropped = dropOuterFillsOfPlaneNets(board);
+    logger::FRLogger::info("prefer_inner_planes: " + std::to_string(dropped) +
+                           " outer-layer fill(s) of nets with an inner plane taken out.");
+  }
   board.expandBoundingBoxToIncludeAllItems();
   board.reduceNetsOfRouteItems();
   bool fixKicadFootprints = routerSettings.fixKicadFootprints.value_or(false);

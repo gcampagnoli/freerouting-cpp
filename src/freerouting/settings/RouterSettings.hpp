@@ -111,6 +111,9 @@ struct AutorouterSettings {
   std::optional<bool> zoned;
   std::optional<double> zonedPersistence;
   std::optional<int> zonedMinConnections;
+  /// A net with a plane on an inner layer: its fills on the outer layers do not connect (they may
+  /// break into islands in the CAD fill), so its pads get a via down to the plane. Off by default.
+  std::optional<bool> preferInnerPlanes;
 };
 
 struct OptimizerSettings {

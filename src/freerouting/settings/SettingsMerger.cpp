@@ -259,6 +259,7 @@ const std::vector<Field<AutorouterSettings>>& autorouterFields() {
       LEAF(T, "zoned", zoned, parseBool),
       LEAF(T, "zoned_persistence", zonedPersistence, parseDouble),
       LEAF(T, "zoned_min_connections", zonedMinConnections, parseInt),
+      LEAF(T, "prefer_inner_planes", preferInnerPlanes, parseBool),
   };
   return f;
 }
