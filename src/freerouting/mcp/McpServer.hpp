@@ -30,6 +30,7 @@ namespace freerouting::mcp {
 
 struct McpJob;
 struct McpSession;
+struct McpToolTask;
 
 class McpServer {
  public:
@@ -54,6 +55,7 @@ class McpServer {
   Json handleToolsList();
   Json handleToolsCall(const Json& params);
   Json callTool(const std::string& name, const Json& args, bool& isError);
+  Json toolTaskJson(const Json& args, bool& isError);
 
   std::shared_ptr<McpJob> findJob(const std::string& id);
   void startJob(const std::shared_ptr<McpJob>& job);
@@ -70,6 +72,7 @@ class McpServer {
   std::mutex mutex_;
   std::map<std::string, std::shared_ptr<McpSession>> sessions_;
   std::map<std::string, std::shared_ptr<McpJob>> jobs_;
+  std::map<std::string, std::shared_ptr<McpToolTask>> toolTasks_;  // async tool calls (get_tool_task)
   std::string clientInfo_;
   std::string commandLine_;
   std::string allocator_;

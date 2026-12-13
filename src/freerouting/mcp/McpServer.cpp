@@ -86,7 +86,22 @@ struct McpJob {
   }
 };
 
+/// A tool call run in the background ("async": true): long zone runs outlast a proxy's call timeout.
+struct McpToolTask {
+  std::string id;
+  std::string tool;
+  Clock::time_point startedAt;
+  std::mutex mutex;  // guards the fields below
+  std::string state = "RUNNING";  // RUNNING, COMPLETED, FAILED
+  std::optional<Clock::time_point> finishedAt;
+  Json result;
+  bool isError = false;
+};
+
 namespace {
+
+/// Tools that take "async": true.
+bool asyncTool(const std::string& name) { return name == "place_route_zone" || name == "route_zone_placement"; }
 
 std::string newUuid() {
   static std::mutex mutex;
@@ -402,6 +417,12 @@ Json prop(const char* type, const std::string& description) {
   return Json::object({{"type", type}, {"description", description}});
 }
 
+Json asyncProp() {
+  return prop("boolean", "Run in the background (default false): the answer is at once {taskId, state: RUNNING}; "
+                         "get_tool_task(taskId) gives the state and, when done, the result. Use it through a "
+                         "proxy, whose call timeout a zone run outlasts.");
+}
+
 Json schema(std::initializer_list<Json::Member> properties, std::vector<std::string> required = {}) {
   Json s = Json::object({{"type", "object"}});
   Json props = Json::object();
@@ -656,6 +677,16 @@ Json toolList() {
                                           {"description", "Footprint boxes overlapping components outside the zone."}})},
               {"fitsBoard", prop("boolean", "The cropped area lies in the board outline.")},
               {"boardGrowth", prop("object", "leftMm, rightMm, topMm, bottomMm past the board outline.")}}))));
+  tools.push(tool("get_tool_task",
+                   "State of a tool call started with async: true (place_route_zone, route_zone_placement); "
+                   "when done, its result.",
+                   schema({{"taskId", prop("string", "From the async call.")}}, {"taskId"}),
+                   schema({{"taskId", prop("string", "The task.")},
+                           {"tool", prop("string", "The tool called.")},
+                           {"state", prop("string", "RUNNING, COMPLETED or FAILED.")},
+                           {"seconds", prop("number", "Time since the start (to the end when done).")},
+                           {"result", prop("object", "The tool's answer, when done.")},
+                           {"isError", prop("boolean", "The tool answered with an error.")}})));
   tools.push(tool(
       "place_route_zone",
       "C++ only: places one zone piece by piece and routes it at once. The part with the most signal pins stays "
@@ -697,6 +728,7 @@ Json toolList() {
                                                              "around their pins."}})},
               {"reserveMm", prop("number", "Half size of the room kept around a priority pin (default: a via).")},
               {"growMm", prop("number", "Grow the zone rectangle on every side (it takes in the parts there).")},
+              {"async", asyncProp()},
               {"rectMm", Json::object({{"type", "array"}, {"items", Json::object({{"type", "number"}})},
                                        {"description", "Zone rectangle [x0, y0, x1, y1] in KiCad mm, instead of "
                                                        "the zone's (the parts inside are placed)."}})},
@@ -730,6 +762,7 @@ Json toolList() {
               {"compareOriginal", prop("boolean", "Route the original placement too (default true).")},
               {"timeoutSeconds", prop("number", "Routing budget of each run in seconds (default 300).")},
               {"outputDsnPath", prop("string", "Write the design with the placements applied here.")},
+              {"async", asyncProp()},
               {"expectedRevision", expectedRevisionProp()}}),
       withEnvelope(schema({{"placementsApplied", prop("object", "applied (count), unit, unknownReferences.")},
                            {"placed", zoneRouting},
@@ -906,11 +939,54 @@ Json McpServer::handleToolsList() { return Json::object({{"tools", toolList()}})
 
 Json McpServer::handleToolsCall(const Json& params) {
   const std::string& name = params["name"].asString();
-  const Json arguments = params["arguments"].isObject() ? params["arguments"] : Json::object();
+  Json arguments = params["arguments"].isObject() ? params["arguments"] : Json::object();
   bool isError = false;
   Json structured;
   try {
-    structured = callTool(name, arguments, isError);
+    if (name == "get_tool_task") {
+      structured = toolTaskJson(arguments, isError);
+    } else if (asyncTool(name) && arguments["async"].isBool() && arguments["async"].asBool()) {
+      auto task = std::make_shared<McpToolTask>();
+      task->id = newUuid();
+      task->tool = name;
+      task->startedAt = Clock::now();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        toolTasks_[task->id] = task;
+      }
+      Json args = Json::object();
+      for (const auto& [key, value] : arguments.members()) {
+        if (key != "async") args.set(key, value);
+      }
+      std::thread([this, task, name, args]() {
+        Log::setThreadContext(task->id);
+        bool error = false;
+        Json out;
+        std::string state = "COMPLETED";
+        try {
+          out = callTool(name, args, error);
+        } catch (const std::exception& e) {
+          error = true;
+          state = "FAILED";
+          out = Json::object({{"error", std::string(e.what())}});
+        }
+        Log::setThreadContext("");
+        std::lock_guard<std::mutex> lock(task->mutex);
+        task->state = state;
+        task->result = std::move(out);
+        task->isError = error;
+        task->finishedAt = Clock::now();
+      }).detach();
+      structured = Json::object({{"taskId", task->id},
+                                 {"tool", name},
+                                 {"state", "RUNNING"},
+                                 {"next_actions", Json::array({action("get_tool_task",
+                                                                      "get_tool_task(taskId=" + task->id +
+                                                                          ") every minute or so until state is "
+                                                                          "COMPLETED or FAILED.")})}});
+    } else {
+      structured = callTool(name, arguments, isError);
+    }
   } catch (const std::exception& e) {
     Json result = Json::object({{"content", Json::array({Json::object({{"type", "text"}, {"text", e.what()}})})},
                                 {"isError", true}});
@@ -925,6 +1001,34 @@ Json McpServer::handleToolsCall(const Json& params) {
     result.set("structuredContent", structured);
   }
   return result;
+}
+
+Json McpServer::toolTaskJson(const Json& args, bool& isError) {
+  std::string id = args["taskId"].isString() ? args["taskId"].asString() : "";
+  std::shared_ptr<McpToolTask> task;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = toolTasks_.find(id);
+    if (it != toolTasks_.end()) task = it->second;
+  }
+  if (task == nullptr) {
+    isError = true;
+    Json known = Json::array();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [taskId, t] : toolTasks_) known.push(Json(taskId));
+    return Json::object({{"error", "no task " + id}, {"tasks", known}});
+  }
+  std::lock_guard<std::mutex> lock(task->mutex);
+  auto end = task->finishedAt.value_or(Clock::now());
+  Json out = Json::object({{"taskId", task->id},
+                           {"tool", task->tool},
+                           {"state", task->state},
+                           {"seconds", std::chrono::duration<double>(end - task->startedAt).count()}});
+  if (task->state != "RUNNING") {
+    out.set("result", task->result);
+    out.set("isError", task->isError);
+  }
+  return out;
 }
 
 std::shared_ptr<McpJob> McpServer::findJob(const std::string& id) {
