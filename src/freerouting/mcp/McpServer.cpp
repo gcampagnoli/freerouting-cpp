@@ -10,6 +10,7 @@
 #include "freerouting/core/HeadlessSession.hpp"
 #include "freerouting/core/RoutingJob.hpp"
 #include "freerouting/core/scoring/BoardStatistics.hpp"
+#include "freerouting/debugview/DebugPublisher.hpp"
 #include "freerouting/drc/DrcReport.hpp"
 #include "freerouting/io/specctra/SesWriter.hpp"
 #include "freerouting/logger/FRLogger.hpp"
@@ -1258,6 +1259,9 @@ void McpServer::startJob(const std::shared_ptr<McpJob>& job) {
       if (!core::prepareDsnJob(*routingJob, job->inputBytes, job->inputName, job->settingsArgs, error)) {
         throw std::runtime_error("cannot read the design: " + error);
       }
+      routingJob->debug.channel = debugview::channelName("job-" + job->id.substr(0, 8), job->inputName);
+      routingJob->debug.design = job->inputName;
+      debugview::DebugPublisher::publish(*routingJob, {"start", 0, "design loaded", true, std::nullopt, {}});
       if (job->cancelRequested) routingJob->thread->requestStop();
       routingJob->state = core::RoutingJobState::RUNNING;
       bool timedOut = false;
@@ -1269,6 +1273,9 @@ void McpServer::startJob(const std::shared_ptr<McpJob>& job) {
         timedOut = watch.fired();
       }
       routingJob->state = timedOut ? core::RoutingJobState::TIMED_OUT : core::RoutingJobState::COMPLETED;
+      debugview::DebugPublisher::publish(*routingJob, {"done", routingJob->getCurrentPass(),
+                                                       timedOut ? "job timed out" : "job finished", true,
+                                                       std::nullopt, {}});
       std::ostringstream ses;
       std::string sessionName = routingJob->name;
       io::specctra::SesWriter::write(*routingJob->board, ses, sessionName);
@@ -1429,6 +1436,9 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     if (!core::prepareDsnJob(routingJob, bytes, designName, settingsArgs, error)) {
       throw std::runtime_error("cannot read the design: " + error);
     }
+    routingJob.debug.design = designName;
+    routingJob.debug.channel = debugview::channelName(
+        name, designName, arg(args, "zoneId").isNumber() ? static_cast<int>(arg(args, "zoneId").asNumber()) : 0);
   };
   // Reads the design of filePath / fileContent / jobId. When expectedRevision is given and differs
   // from the revision of the bytes, returns the STALE_REVISION answer instead of preparing the board.

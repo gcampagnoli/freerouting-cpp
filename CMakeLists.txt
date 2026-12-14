@@ -32,6 +32,7 @@ add_library(freerouting_core STATIC ${FREEROUTING_CORE_SOURCES})
 target_include_directories(freerouting_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(freerouting_core PUBLIC Boost::headers Threads::Threads)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/freerouting/mcp/McpServer.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/freerouting/mcp/DebugViewServer.cpp
   PROPERTIES COMPILE_DEFINITIONS FREEROUTING_CPP_VERSION="${PROJECT_VERSION}")
 
 # mimalloc: the router allocates huge numbers of small, short-lived objects (shared_ptr geometry),

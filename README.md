@@ -432,6 +432,55 @@ reference from the pin; `table` returns a text table, with the name column `name
 22) and `netTailChars` characters of each net name (default all). A pad that is not in the design is
 reported in `missingPads`, not as an error.
 
+### Graphical debug view (C++ only)
+
+A second MCP connection to the same executable shows the routing as images: the whole board or a
+zone, with the connections, the open ones, the pass and the DRC clearance violations.
+
+```json
+{
+  "mcpServers": {
+    "freerouting-cpp": { "command": "/usr/bin/freerouting_mcp", "args": ["-ll", "warn"] },
+    "freerouting-debug": { "command": "/usr/bin/freerouting_mcp", "args": ["--debug-view"] }
+  }
+}
+```
+
+While the debug view is connected, the routing server writes board snapshots to the debug
+directory, `<temp>/freerouting-debug` by default. Both servers must see the same directory: they must
+run on the same machine and as the same user, or both get `--debug-dir <dir>`. The view keeps
+`viewers/<pid>.alive` fresh, and the routing server publishes only while that file is recent. With
+`--debug-publish always` the routing server always publishes, and with `--debug-publish off` it never
+does.
+
+A snapshot is the board drawing (outline, traces, vias, pins, areas, components), the ratsnest of the
+open connections, the clearance violations and the counts. Snapshots are taken in the routing thread
+between passes and only read the board, so the routing results do not change. Each channel publishes
+at most once every 3 s, and publishing takes at most about 10% of the time.
+
+Channels:
+
+| Channel | What it shows |
+|---|---|
+| `job-<id>-<design>` | A job of `autoroute_board` or `start_job`: at the start, during fanout, after every routing pass and at the end. |
+| `job-<id>-<design>/zone<N>` | Zone N of a job routed with `autorouter.zoned`: the zone's own copy, pass by pass. |
+| `<tool>-<design>-zone<N>` | `place_route_zone` (after every part placed, and the routing after it) and `route_zone_placement`. |
+
+Tools of the debug view:
+
+| Tool | |
+|---|---|
+| `list_views` | The channels, most recent first: stage, pass, connections, unrouted, DRC violations, time since the last update. |
+| `show_view` | PNG of a channel (`channel`, or a part of its name; `latest` by default). `zoneId` on a zoned job shows that zone's own routing; with `fromBoard` it shows the board cut to the zone. Also: `layers` (names or indices), `window` `{x0, y0, x1, y1}` in mm (DSN coordinates, y up, like `x0Mm` of `get_board_zones`), `widthPx`, `ratsnest`, `violations`, `componentNames`, `format` (`png`, `svg`, `both`), `saveTo`. On the image, each zone rectangle carries `U open/connections V violations P pass`. The text lists the counts, the zones, the violations and the nets with the most open connections. |
+| `view_history` | The counts of a channel, one row per publication (pass by pass). |
+| `wait_for_view` | Waits for the next publication of a channel, also one that does not exist yet. |
+| `clear_views` | Removes old channels. |
+
+The colors are the defaults of the Java GUI (`ItemColorTableModel`, `OtherColorTableModel`):
+`src/freerouting/gui/rendering/BoardPalette` is the first piece of the GUI port. The images are
+drawn without any image library, with a small rasterizer and PNG encoder in
+`src/freerouting/debugview`.
+
 ## Tests
 
 `tests/data` holds the designs the unit tests use, taken from the Freerouting repository

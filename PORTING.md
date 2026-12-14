@@ -306,6 +306,29 @@ CLI session file); none of them exists in Java.
   `completeShape` / `restrainShape` use the room octagons by reference (`shapeRef()`).
 - Tried and dropped: LTO (`-flto`) does not link with MinGW (`.gnu.linkonce` thunk conflicts).
 
+## GUI port
+
+The GUI (`gui/*` Swing, gtkmm 4 in the port) starts with the board drawing, which the MCP debug view
+(`freerouting_mcp --debug-view`, see the README) uses headless:
+
+- `gui/rendering/BoardPalette`: the default colors of `ItemColorTableModel` (per layer, the inner
+  signal layers cycling through 6 trace colors, the power layers black), `OtherColorTableModel` and
+  `ColorIntensityTable`. The Swing table models (editing, saving, locale) are not ported.
+- `debugview/BoardSnapshot`: the items to draw as plain millimetre geometry, taken from the board
+  (outline, traces, vias, pins per layer, obstacle and conduction areas, component positions), plus
+  the ratsnest (`DesignRulesChecker.getAllAirlines`) and the clearance violations
+  (`getAllClearanceViolations`). Taking it only reads the board: the board hash does not change and
+  the routing results stay the same (checked on Issue034 with publishing always on: same SES).
+- `debugview/SnapshotRenderer` and `debugview/Raster`: draw the layers bottom up with the top layer
+  in front, as `BoardRenderer` does with the default layer order. Planes are filled at their
+  intensity, keepouts are drawn as outlines, and incompletes and violations go on top. The PNG
+  needs no library: it is an indexed image with no antialiasing, compressed with a fixed Huffman
+  deflate. The SVG holds the same geometry.
+
+Not ported yet: `GraphicsContext` with the screen transform, zoom and the active layer,
+`ItemDrawInfo` highlighting, `NetIncompletesGraphics` length violation markers, interactive
+selection and editing, and the board frame and menus.
+
 ## Temporary stubs
 
 To be replaced when the corresponding package is ported:

@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace freerouting::board::facade {
 class RoutingBoard;
@@ -80,6 +81,22 @@ struct PhaseMetrics {
   PhaseDetail optimizer;
 };
 
+/// Debug view (debugview/DebugPublisher): a zone rectangle in mm.
+struct DebugZoneRect {
+  int id = 0;
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  std::string channel;  // the channel of the zone's own routing
+};
+
+/// Where the debug view gets this job's board snapshots. No channel: none are published.
+struct DebugTag {
+  std::string channel;
+  std::string design;
+  std::optional<DebugZoneRect> zone;  // the job's board is the copy of this zone
+  std::vector<DebugZoneRect> zones;   // the zones a zoned job routes
+  int firstNet = 0;  // > 0: count only the nets from this number on (the zone nets of a zone copy)
+};
+
 class RoutingJob {
  public:
   std::string shortName = "N/A";
@@ -94,6 +111,8 @@ class RoutingJob {
   std::optional<std::chrono::steady_clock::time_point> timeoutAt;
   /// KiCadProject.narrowestTraceWidthUm() of the Java job (nullopt without a KiCad project).
   std::optional<double> kicadNarrowestTraceWidthUm;
+  /// Debug view publication (no effect on routing).
+  DebugTag debug;
 
   void setCurrentPass(int pass) { currentPass_ = pass; }
   int getCurrentPass() const { return currentPass_; }

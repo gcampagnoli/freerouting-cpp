@@ -10,6 +10,7 @@
 #include "freerouting/board/model/structure/LayerStructure.hpp"
 #include "freerouting/core/RoutingJob.hpp"
 #include "freerouting/core/scoring/BoardStatistics.hpp"
+#include "freerouting/debugview/DebugPublisher.hpp"
 #include "freerouting/drc/DesignRulesChecker.hpp"
 #include "freerouting/logger/FRLogger.hpp"
 #include "freerouting/rules/BoardRules.hpp"
@@ -87,6 +88,12 @@ void AutorouteBatchLoop::runFanoutStage(core::RoutingJob& job) {
         status.boardStatistics != nullptr ? status.boardStatistics->connections.incompleteCount : std::nullopt;
     fanoutCounters.fanoutExtraViasCount = status.extraViasThisPass;
     router_.fireBoardUpdatedEvent(status.boardStatistics.get(), fanoutCounters, router_.board.get());
+    debugview::DebugPublisher::publish(
+        job.debug, *router_.board,
+        {"fanout", status.passNo,
+         "fanout pass " + std::to_string(status.passNo) + ", " + std::to_string(status.pinsToGo) + " pins to go",
+         false, std::nullopt,
+         {{"pinsToGo", static_cast<double>(status.pinsToGo)}, {"fanouted", static_cast<double>(status.routedCount)}}});
     if (status.passCompleted) {
       job.logInfo(format("Fanout pass #%d on board '%s' completed in %.2f seconds with %d SMD pin%s fanouted, %d not "
                          "routed, %d insert error%s, +%d extra via%s (%d SMD pin%s still to check in pass, ripup "
@@ -317,7 +324,12 @@ bool AutorouteBatchLoop::run() {
     } else {
       passCompletedMessage += ".";
     }
-    if (!isOptimizerAutorouter) job.logInfo(passCompletedMessage);
+    if (!isOptimizerAutorouter) {
+      job.logInfo(passCompletedMessage);
+      debugview::DebugPublisher::publish(job.debug, *router_.board,
+                                         {"routing", currentPass, "pass " + std::to_string(currentPass), false,
+                                          boardScoreAfter, {}});
+    }
     if (settings.autorouter->saveIntermediateStages.value_or(false)) {
       router_.fireBoardSnapshotEvent(router_.board.get());
     }
@@ -417,6 +429,11 @@ bool AutorouteBatchLoop::run() {
     }
   }
   job.board = router_.board;
+  if (!isOptimizerAutorouter) {
+    debugview::DebugPublisher::publish(job.debug, *router_.board,
+                                       {"routing", currentPass, "routing ended after pass " + std::to_string(currentPass),
+                                        true, std::nullopt, {}});
+  }
   if (!router_.lastStopReason) {
     if (job.state == core::RoutingJobState::TIMED_OUT) {
       router_.lastStopReason = BatchAutorouter::StopReason::TIMED_OUT;

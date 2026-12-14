@@ -18,6 +18,7 @@
 #include "freerouting/core/TimeoutWatch.hpp"
 #include "freerouting/core/library/BoardLibrary.hpp"
 #include "freerouting/core/library/Padstack.hpp"
+#include "freerouting/debugview/DebugPublisher.hpp"
 #include "freerouting/drc/NetIncompletes.hpp"
 #include "freerouting/drc/ClearanceViolation.hpp"
 #include "freerouting/drc/DesignRulesChecker.hpp"
@@ -108,6 +109,17 @@ std::string fmt(double value, int decimals) {
   char buffer[64];
   std::snprintf(buffer, sizeof buffer, "%.*f", decimals, value);
   return buffer;
+}
+
+/// A zone rectangle of the debug view (mm) from board units.
+core::DebugZoneRect debugRect(int id, double x0, double y0, double x1, double y1, double unitsPerMm,
+                              const std::string& channel) {
+  const double k = unitsPerMm > 0 ? 1.0 / unitsPerMm : 1.0;
+  return core::DebugZoneRect{id, x0 * k, y0 * k, x1 * k, y1 * k, channel};
+}
+
+std::string zoneChannel(const core::RoutingJob& parent, int zoneId) {
+  return parent.debug.channel.empty() ? std::string() : parent.debug.channel + "/zone" + std::to_string(zoneId);
 }
 
 /// The open connections (airlines) of the routed, non plane nets.
@@ -618,7 +630,9 @@ void prepareZoneTask(RoutingBoard& board, const std::vector<Connection>& connect
 }
 
 /// Step 3 routing: routes the board copy of a zone with its own autorouter (own stop state).
-void runZoneTask(const core::RoutingJob& parent, ZoneTask& task) {
+/// subChannel: the zone publishes to <parent channel>/zone<id> (zoned routing), else to the parent's
+/// channel (one rectangle routed for a tool).
+void runZoneTask(const core::RoutingJob& parent, ZoneTask& task, bool subChannel = true) {
   auto zoneStarted = std::chrono::steady_clock::now();
   try {
     core::RoutingJob zoneJob;
@@ -628,6 +642,14 @@ void runZoneTask(const core::RoutingJob& parent, ZoneTask& task) {
     zoneJob.routerSettings = task.settings;
     zoneJob.timeoutAt = parent.timeoutAt;  // own stop state: an autorouter stops its thread when done
     zoneJob.state = core::RoutingJobState::RUNNING;
+    zoneJob.debug.channel = subChannel ? zoneChannel(parent, task.id) : parent.debug.channel;
+    zoneJob.debug.design = parent.debug.design;
+    zoneJob.debug.firstNet = task.firstNewNet;
+    if (!zoneJob.debug.channel.empty()) {
+      const double upm = task.board->communication->physicalToBoard(1.0, board::model::structure::Unit::MM);
+      zoneJob.debug.zone = debugRect(task.id, task.zone.box.x0, task.zone.box.y0, task.zone.box.x1, task.zone.box.y1,
+                                     upm, zoneJob.debug.channel);
+    }
     core::TimeoutWatch watch(zoneJob);
     pipeline::BatchAutorouter autorouter(zoneJob);
     autorouter.runBatchLoop();
@@ -695,6 +717,16 @@ void ZonedRouter::routeZones() {
                    [&](size_t a, size_t b) { return tasks[a].zone.work > tasks[b].zone.work; });
   job_.logInfo("Zoned routing: " + std::to_string(tasks.size()) + " zones, " + std::to_string(connections.size()) +
                " open connections, " + std::to_string(threads) + " threads.");
+  if (!job_.debug.channel.empty()) {
+    job_.debug.zones.clear();
+    for (const ZoneTask& task : tasks) {
+      job_.debug.zones.push_back(debugRect(task.id, task.zone.box.x0, task.zone.box.y0, task.zone.box.x1,
+                                           task.zone.box.y1, unitsPerMm, zoneChannel(job_, task.id)));
+    }
+    debugview::DebugPublisher::publish(job_.debug, board,
+                                       {"zones", 0, "routing " + std::to_string(tasks.size()) + " zones", true,
+                                        std::nullopt, {{"zones", static_cast<double>(tasks.size())}}});
+  }
   std::atomic<size_t> next{0};
   auto worker = [&]() {
     for (;;) {
@@ -747,6 +779,8 @@ void ZonedRouter::routeZones() {
     task.board.reset();
   }
   logViolations(job_, board, "after merge", stubViaIds_);
+  debugview::DebugPublisher::publish(job_.debug, board,
+                                     {"zones", 0, "zones merged, backbones next", true, std::nullopt, {}});
   double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   job_.logInfo("Zoned routing: merged " + std::to_string(mergedTraces) + " traces and " + std::to_string(mergedVias) +
                " vias (" + std::to_string(stubViaIds_.size()) + " stub vias) in " + fmt(seconds, 2) +
@@ -1028,7 +1062,7 @@ ZoneRouteResult routeZoneRect(core::RoutingJob& job, double x0, double y0, doubl
   result.violationsBefore = task.violationsBefore;
   result.setupSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
-  runZoneTask(job, task);
+  runZoneTask(job, task, false);
   result.ok = task.ok;
   result.error = task.error;
   result.unroutedAfter = task.unroutedAfter;
@@ -1148,6 +1182,7 @@ int routeOnce(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard
   core::RoutingJob zoneJob;
   zoneJob.name = parent.name;
   zoneJob.shortName = parent.shortName + "/place";
+  zoneJob.debug = parent.debug;
   zoneJob.board = board;
   zoneJob.routerSettings = routerSettings;
   zoneJob.timeoutAt = until.has_value() ? until : parent.timeoutAt;
@@ -1218,6 +1253,10 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
   auto routerSettings = std::make_shared<settings::RouterSettings>(task.settings->clone());
   routerSettings->autorouter->maxPasses = std::max(1, options.passesPerPart);
   std::shared_ptr<RoutingBoard> current = task.board;
+  if (!job.debug.channel.empty()) {
+    job.debug.zone = debugRect(0, x0, y0, x1, y1, upm, job.debug.channel);
+    job.debug.firstNet = task.firstNewNet;
+  }
 
   // ---- the moveable parts of the rectangle ----
   std::vector<PartGeometry> parts;
@@ -1607,6 +1646,15 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     placed[i] = true;
     if (step0 == 0) result.anchor = g.name;
     result.parts.push_back(out);
+    debugview::DebugPublisher::publish(
+        job.debug, *current,
+        {"placement", 0, "placed " + g.name + " (" + std::to_string(result.parts.size()) + " of " +
+                             std::to_string(parts.size()) + ")",
+         true, std::nullopt,
+         {{"placed", static_cast<double>(result.parts.size())},
+          {"parts", static_cast<double>(parts.size())},
+          {"open", static_cast<double>(open)},
+          {"priorityOpen", static_cast<double>(total(openPriority))}}});
   }
 
   // ---- a last full routing of everything still open ----
@@ -1630,6 +1678,13 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
 
   // ---- result: the poses, and a self check of the pins ----
   task.board = current;
+  debugview::DebugPublisher::publish(
+      job.debug, *current,
+      {"placement", 0, std::string("placement done") + (result.timedOut ? " (timed out)" : ""), true, std::nullopt,
+       {{"placed", static_cast<double>(result.parts.size())},
+        {"parts", static_cast<double>(parts.size())},
+        {"open", static_cast<double>(open)},
+        {"priorityOpen", static_cast<double>(total(openPriority))}}});
   current->finishAutoroute();
   result.unroutedAfter = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
   result.open = listOpen(task, *current);
