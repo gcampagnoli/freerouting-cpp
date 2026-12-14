@@ -80,6 +80,10 @@ class McpServer {
   std::string clientInfo_;
   std::string commandLine_;
   std::vector<std::string> baseSettingsArgs_;
+  // place_route_zone: priority nets closed in earlier runs, by design and zone (also kept in
+  // <design>.zone-memory.json when the design is a file).
+  std::mutex zoneMemoryMutex_;
+  std::map<std::string, std::vector<std::string>> zoneMemory_;
   std::string allocator_;
   std::chrono::system_clock::time_point startedAt_ = std::chrono::system_clock::now();
 

@@ -1272,26 +1272,46 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
   if (job.timeoutAt.has_value()) result.budgetSeconds = std::chrono::duration<double>(*job.timeoutAt - started).count();
 
   // ---- the priority nets (zone net numbers) and their open connections ----
+  // The order of priorityNets is a rank: the first net weighs more than all those after it.
   std::set<int> priority;
+  std::map<int, int> rankOf;  // zone net -> index in priorityNets
+  const int ranks = static_cast<int>(options.priorityNets.size());
   for (int net = task.firstNewNet; net <= current->rules->nets.maxNetNumber(); net++) {
     rules::Net* zoneNet = current->rules->nets.get(net);
     if (zoneNet == nullptr) continue;
     std::string name = zoneNet->name;
     size_t cut = name.rfind("~zone");
     if (cut != std::string::npos) name = name.substr(0, cut);
-    for (const std::string& wanted : options.priorityNets) {
-      if (wanted == name) priority.insert(net);
+    for (int r = 0; r < ranks; r++) {
+      if (options.priorityNets[r] == name) {
+        priority.insert(net);
+        rankOf.emplace(net, r);
+        break;
+      }
     }
   }
+  // Open connections per rank; compared lexicographically, fewer open on an earlier net wins.
+  using RankedOpen = std::vector<int>;
   auto priorityOpen = [&](RoutingBoard& b) {
-    int count = 0;
+    RankedOpen count(ranks, 0);
     for (int net : priority) {
       std::vector<Item*> items = b.getConnectableItems(net);
       if (items.size() < 2) continue;
       drc::NetIncompletes incompletes(net, items, b);
-      count += static_cast<int>(incompletes.getIncompletes().size());
+      count[rankOf[net]] += static_cast<int>(incompletes.getIncompletes().size());
     }
     return count;
+  };
+  auto noWorse = [](const RankedOpen& a, const RankedOpen& b) {
+    for (size_t k = 0; k < a.size(); k++) {
+      if (a[k] > b[k]) return false;
+    }
+    return true;
+  };
+  auto total = [](const RankedOpen& a) {
+    int sum = 0;
+    for (int v : a) sum += v;
+    return sum;
   };
 
   // ---- lift them: far from the board, nets of their pins taken away ----
@@ -1440,7 +1460,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
 
   std::vector<bool> placed(parts.size(), false);
   int open = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
-  int openPriority = 0;
+  RankedOpen openPriority(ranks, 0);
   int order = 0;
 
   // ---- the anchor: most signal pins, at its place, turned towards its fixed ends ----
@@ -1452,7 +1472,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     size_t i = anchor;
     if (step0 > 0) {
       // Next: the unplaced part with most pins on nets that already have a placed end.
-      // A part with a priority net among those goes first.
+      // A part with a priority net among those goes first, the earlier its net in priorityNets the sooner.
       int bestShared = -1;
       int bestUrgent = -1;
       i = parts.size();
@@ -1464,7 +1484,8 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
           auto it = ends.find(net);
           if (net != 0 && it != ends.end() && !it->second.empty()) {
             shared++;
-            if (priority.count(net) > 0) urgent = 1;
+            auto rank = rankOf.find(net);
+            if (rank != rankOf.end()) urgent = std::max(urgent, ranks - rank->second);
           }
         }
         if (urgent > bestUrgent || (urgent == bestUrgent && shared > bestShared) ||
@@ -1553,7 +1574,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     }
     std::shared_ptr<RoutingBoard> best;
     int bestOpen = std::numeric_limits<int>::max();
-    int bestPriority = std::numeric_limits<int>::max();
+    RankedOpen bestPriority;
     size_t bestIndex = 0;
     for (size_t c = 0; c < candidates.size(); c++) {
       std::shared_ptr<RoutingBoard> trial = candidates.size() == 1 ? current : current->deepCopy();
@@ -1567,14 +1588,14 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
                           : routeOnce(job, trial, routerSettings, task.firstNewNet, placeUntil);
       result.routerRuns++;
       out.tries++;
-      int trialPriority = priority.empty() ? 0 : priorityOpen(*trial);
-      if (trialPriority < bestPriority || (trialPriority == bestPriority && trialOpen < bestOpen)) {
+      RankedOpen trialPriority = priorityOpen(*trial);
+      if (best == nullptr || trialPriority < bestPriority || (trialPriority == bestPriority && trialOpen < bestOpen)) {
         bestPriority = trialPriority;
         bestOpen = trialOpen;
         best = trial;
         bestIndex = c;
       }
-      if ((trialOpen <= open && trialPriority <= openPriority) || deadlinePassed()) break;  // nothing new open
+      if ((trialOpen <= open && noWorse(trialPriority, openPriority)) || deadlinePassed()) break;  // nothing new open
     }
     current = best;
     open = bestOpen;
@@ -1598,7 +1619,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
     std::shared_ptr<RoutingBoard> trial = current->deepCopy();
     int finalOpen = routeOnce(job, trial, finalSettings, task.firstNewNet);
     result.routerRuns++;
-    int finalPriority = priority.empty() ? 0 : priorityOpen(*trial);
+    RankedOpen finalPriority = priorityOpen(*trial);
     if (finalPriority < openPriority || (finalPriority == openPriority && finalOpen < open)) {
       current = trial;
       open = finalOpen;
@@ -1612,7 +1633,7 @@ ZonePlaceResult placeAndRouteZone(core::RoutingJob& job, double x0, double y0, d
   current->finishAutoroute();
   result.unroutedAfter = openConnections(*current, task.firstNewNet, current->rules->nets.maxNetNumber());
   result.open = listOpen(task, *current);
-  result.priorityOpen = priority.empty() ? 0 : priorityOpen(*current);
+  result.priorityOpen = total(priorityOpen(*current));
   countRouting(task, upm, result.traces, result.vias, result.traceLengthMm);
   for (ZonePlacedPart& out : result.parts) {
     Component* component = current->components.get(out.name);

@@ -163,6 +163,9 @@ and `body` like the Java tools, and return `{status, contentType, body}`.
 | `extract_zone_model`, `check_zone_placement` | C++ only: one zone to the CadMust-Neo placer and back (see below). |
 | `route_zone_placement` | C++ only: routes a placed zone to measure how routable the placement is (see below). |
 | `place_route_zone` | C++ only: places a zone part by part, routing after each part (see below). |
+| `release_nets` | C++ only: DSN to DSN for a partial rip-up and reroute (see below). |
+| `repair_ses` | C++ only: SES to SES, shrinks the drill of vias with a small annular ring and drops the dangling items of a KiCad DRC (see below). |
+| `pair_route_ratio` | C++ only: pad to pad straight line against the route length of differential pairs (see below). |
 
 `get_board_zones` takes `filePath`, `fileContent` or `jobId`, and optionally `persistence`,
 `minConnections` (defaults: the job's `zoned_persistence` / `zoned_min_connections`, else 0.2 /
@@ -337,6 +340,18 @@ the same rectangle as `extract_zone_model` (`zoneId`, `fill`):
 5. A last routing of the whole zone (`finalPasses`, default the job's) takes what is still open.
 6. Once `timeoutSeconds` (default 600) has passed, the remaining parts are placed without routing.
 
+`priorityNets` lists the nets that must arrive, most important first: the order is a rank. Parts on
+them are placed first, an earlier net sooner. A pose wins when it leaves fewer connections open on the
+first net, then on the second, and so on, and then fewer open in all. Room for a via is kept around
+their pins (`reserveMm`).
+
+The zone has a memory (`rememberClosedNets`, default true): each priority net left with no open
+connection is remembered for that design and zone, and in later runs it goes after the given
+`priorityNets`, so a net that arrived once does not open again when the list changes. The server
+keeps it, and for a `filePath` design also in `<filePath>.zone-memory.json`, so it outlives a restart.
+`forgetClosedNets` clears it. The result gives `priorityNetsUsed` (the order used),
+`rememberedNets`, `newlyRemembered` and `rememberedButOpen`. Nothing is remembered after a timeout.
+
 The result gives the anchor, the order and pose of each part (KiCad mm and degrees), its tries and
 the open connections after it, plus the final routing. `outputPath` writes the placed zone model,
 which `route_zone_placement` can route again from scratch. `outputSesPath` writes a Specctra session
@@ -363,6 +378,59 @@ optimizer) go to every job running at that time.
 Not ported: the HTTP, SSE and WebSocket transports, authentication, analytics, KiCad JSON inputs
 and outputs (`upload_job_input_json`, `download_job_output_json`), `.rules` inputs, log streaming
 and the zone island check of the DRC report.
+
+### Board post-processing tools (C++ only)
+
+Three tools that came out of closing the routing of a real board with KiCad's Python API. They work
+on Specctra DSN / SES text and on the KiCad DRC JSON, never on a KiCad board file: locking the
+tracks of a `.kicad_pcb` and refilling its zones stay with KiCad. Everything that the scripts had in
+the code is an argument, with the old value as the default. Paths are on the machine of the server.
+
+| Tool | What it does |
+|---|---|
+| `release_nets` | DSN to DSN, for a partial rip-up and reroute. |
+| `repair_ses` | SES to SES, from the DRC JSON of the board the SES was imported into. |
+| `pair_route_ratio` | Straight line against route length, for differential pairs. |
+
+**`release_nets`** reads the design (`filePath`, `fileContent` or `jobId`) and writes `outputPath`.
+The wires and vias of the nets whose name starts with one of `netPrefixes` (an array, or one comma
+separated string) and is not in `excludeNets` get `releasedType` (default `route`: the router may rip
+them up). Everything else gets `lockedType` (default `fix`), unless `lockOthers` is false. Items that
+are also in the wiring of the protected design (`protectedFilePath` or `protectedFileContent`, e.g. the
+hand routed original) stay locked: they match by net, layer and endpoints, rounded to
+`keyRoundingUm` (default 20). `layerTypes` sets the type of structure layers, e.g.
+`{"GND_PLANE1": "power"}`. `releasedItemsPath` writes the released items as JSON, in KiCad mm (y down),
+so that the `.kicad_pcb` the SES goes back into can be locked to match. The answer has the counts,
+the `topNets` (default 12) nets with most released items, the layers changed or not found, the
+`input_revision` and the `board_revision` of the new DSN.
+
+**`repair_ses`** reads the SES (`sesPath`, or the routed output of `jobId`) and the DRC JSON of the
+board it was imported into (`drcPath` or `drcContent`, from `kicad-cli pcb drc --format json`), and
+writes `outputPath`. For each via of the `annularTypes` violations (default `annular_width`) the drill
+becomes diameter minus `drillDeltaMm` (default 0.30), not below `minDrillMm` (default 0.2). In a SES
+the drill is part of the padstack name `<prefix>_<diameter>:<drill>_um`, so the via gets the new name,
+and the padstack is added to the library when it is missing (`addPadstacks`). KiCad's SES import
+honours that drill for any value except the one of the board's default via: a padstack named
+`Via[0-3]_600:300_um` gets the drill of the net class (0.4 on a power net). A via that the DRC still
+flags although its padstack already has the wanted drill is therefore given `substitutedDrillStepUm`
+less (default 1 um: 0.299 mm); 0 leaves it alone. Wires with a `(type ...)` in `ignoredWireTypes`
+(default `protect`, `fix`: the locked tracks the router sends back, which KiCad does not import) are
+never touched. The track segments of
+`trackDanglingTypes` (default `track_dangling`) and the vias of `viaDanglingTypes` (default
+`via_dangling`) are removed; a wire that loses a middle segment is split in two. An item is found by
+net and position within `matchToleranceMm` (default 0.05); a track segment also by the length at the
+end of its DRC description, within `lengthToleranceMm` (default 0.01, negative to ignore it), because the
+DRC position can be either end. The answer lists what was not found, what was ambiguous (left in
+place) and what could not be fixed. Removing a dangling segment can leave the next one dangling:
+run the DRC and the tool again.
+
+**`pair_route_ratio`** reads a design and, for each pair `{name, padsP: ["REF.PIN", "REF.PIN"], padsN:
+[...], lengthP?, lengthN?}`, gives the straight line between the pad centres of P and of N, and with
+the route lengths you measured (mm) the ratio route / straight (a straight line shorter than
+`minDistanceMm`, default 0.1, counts as that) and the skew. `padSeparator` (default `.`) splits the
+reference from the pin; `table` returns a text table, with the name column `nameWidth` wide (default
+22) and `netTailChars` characters of each net name (default all). A pad that is not in the design is
+reported in `missingPads`, not as an error.
 
 ## Tests
 

@@ -2,6 +2,7 @@
 #include "freerouting/board/model/structure/Unit.hpp"
 #include "freerouting/board/state/Communication.hpp"
 #include "freerouting/mcp/ZoneModel.hpp"
+#include "freerouting/mcp/PcbTools.hpp"
 
 #include "freerouting/autoroute/pipeline/RoutingPipeline.hpp"
 #include "freerouting/autoroute/zoned/ZonedRouter.hpp"
@@ -753,9 +754,22 @@ Json toolList() {
                                                 "down without routing.")},
               {"priorityNets", Json::object({{"type", "array"}, {"items", Json::object({{"type", "string"}})},
                                              {"description", "Nets that must arrive (e.g. the ones left open by "
-                                                             "an earlier run): their parts go first, a spot "
-                                                             "leaving fewer of them open wins, and room is kept "
-                                                             "around their pins."}})},
+                                                             "an earlier run), most important first: the order "
+                                                             "is a rank. Their parts go first (an earlier net "
+                                                             "sooner); a spot wins when it leaves fewer open on "
+                                                             "the first net, then on the second, and so on, then "
+                                                             "fewer open in all; room is kept around their pins. "
+                                                             "Nets closed in earlier runs of the zone are added "
+                                                             "after these (rememberClosedNets)."}})},
+              {"rememberClosedNets", prop("boolean", "Memory of the zone (default true): priority nets that "
+                                                     "arrived in earlier runs of this design and zone go after "
+                                                     "priorityNets, so they do not open again; the nets that "
+                                                     "arrive in this run are added. Kept by the server and, for "
+                                                     "a filePath design, in <filePath>.zone-memory.json. "
+                                                     "Results: priorityNetsUsed, rememberedNets, "
+                                                     "newlyRemembered, rememberedButOpen.")},
+              {"forgetClosedNets", prop("boolean", "Clear the memory of this zone before the run (default "
+                                                   "false), e.g. after the zone or the design changed.")},
               {"reserveMm", prop("number", "Half size of the room kept around a priority pin (default: a via).")},
               {"growMm", prop("number", "Grow the zone rectangle on every side (it takes in the parts there).")},
               {"async", asyncProp()},
@@ -815,6 +829,103 @@ Json toolList() {
       schema({{"count", prop("integer", "Settings listed.")},
               {"usage", prop("string", "How to pass them.")},
               {"settings", prop("array", "{path, cli, group, type, default, value, description}.")}})));
+  // ---- Board post-processing tools (PcbTools.hpp), C++ only ----
+  auto stringArrayProp = [](const std::string& description) {
+    return Json::object({{"type", "array"}, {"items", Json::object({{"type", "string"}})}, {"description", description}});
+  };
+  tools.push(tool(
+      "release_nets",
+      "C++ only. DSN to DSN, for a partial rip-up and reroute: the wires and vias of the nets whose name starts "
+      "with one of netPrefixes (and is not in excludeNets) get the type releasedType (default route, so the router "
+      "may rip them up); every other wire and via gets lockedType (default fix), and so does any item that also "
+      "appears in the wiring of the protected design (protectedFilePath: same net, layer and endpoints, rounded to "
+      "keyRoundingUm). layerTypes changes the (type ...) of structure layers, e.g. {\"GND_PLANE1\": \"power\"}. The "
+      "result goes to outputPath; the design itself comes from filePath, fileContent or jobId. It does not touch "
+      "any KiCad board: the tracks of the .kicad_pcb that the SES is imported into must be locked by KiCad, and "
+      "releasedItemsPath writes the released items (KiCad mm, y down) for that.",
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+              {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+              {"jobId", prop("string", "Use the input of this job instead.")},
+              {"outputPath", prop("string", "Where to write the new DSN.")},
+              {"netPrefixes", stringArrayProp("Net name prefixes to release (or one comma separated string).")},
+              {"excludeNets", stringArrayProp("Exact net names never released.")},
+              {"protectedFilePath", prop("string", "DSN whose wiring stays protected (e.g. the hand routed original).")},
+              {"protectedFileContent", prop("string", "Its text, instead of protectedFilePath.")},
+              {"releasedType", prop("string", "Type of the released items (default route).")},
+              {"lockedType", prop("string", "Type of the others (default fix).")},
+              {"lockOthers", prop("boolean", "Give lockedType to everything else (default true); false leaves it as is.")},
+              {"keyRoundingUm", prop("number", "Rounding of the geometric key, in um (default 20).")},
+              {"layerTypes", prop("object", "New type by layer name, e.g. {\"GND_PLANE1\": \"power\"}.")},
+              {"topNets", prop("integer", "Nets listed in the report by number of released items (default 12).")},
+              {"releasedItemsPath", prop("string", "Write the released items here as JSON.")}},
+             {"netPrefixes", "outputPath"}),
+      schema({{"released", prop("object", "wires, vias, nets, topNets.")},
+              {"locked", prop("object", "wires, vias, protectedKept.")},
+              {"layerTypesChanged", prop("array", "{layer, from, to}.")},
+              {"layersNotFound", prop("array", "Layers of layerTypes the design does not have.")},
+              {"warnings", prop("array", "Points to look at.")},
+              {"board_revision", prop("string", "Revision (hash) of the new DSN.")},
+              {"input_revision", prop("string", "Revision (hash) of the DSN read.")},
+              {"outputPath", prop("string", "The file written.")}})));
+  tools.push(tool(
+      "pair_route_ratio",
+      "C++ only. For differential pairs: the straight line between the pads at the two ends of each route "
+      "(from the design's pad centres) against the route length you measured, per pair: straight distance of P and "
+      "N, route / straight ratio (a straight line shorter than minDistanceMm counts as minDistanceMm) and skew. "
+      "Each pair is {name, padsP: [\"REF.PIN\", \"REF.PIN\"], padsN: [...], lengthP?, lengthN?}. A pad that does "
+      "not exist is reported, not an error. Positions are KiCad mm (y down).",
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+              {"fileContent", prop("string", "DSN design text (instead of filePath).")},
+              {"jobId", prop("string", "Use the input and settings of this job instead.")},
+              {"pairs", Json::object({{"type", "array"},
+                                      {"items", Json::object({{"type", "object"}})},
+                                      {"description", "Pairs: {name, padsP:[a,b], padsN:[a,b], lengthP?, lengthN?} "
+                                                      "(lengths in mm)."}})},
+              {"minDistanceMm", prop("number", "Least straight distance used in a ratio, in mm (default 0.1).")},
+              {"padSeparator", prop("string", "Separator of reference and pin in a pad name (default \".\").")},
+              {"netTailChars", prop("integer", "Net names in the table: keep only the last n characters (default all).")},
+              {"table", prop("boolean", "Also return a text table (default false).")},
+              {"nameWidth", prop("integer", "Width of the name column of the table (default 22).")},
+              {"expectedRevision", expectedRevisionProp()}},
+             {"pairs"}),
+      withEnvelope(schema({{"pairs", prop("array", "One entry per pair.")},
+                           {"missingPads", prop("array", "Pad names that are not in the design.")},
+                           {"table", prop("string", "Text table (with table: true).")}}))));
+  tools.push(tool(
+      "repair_ses",
+      "C++ only. SES to SES, from a KiCad DRC JSON of the board that the SES was imported into (positions in "
+      "mm, KiCad y down): (1) for each via of the annularTypes violations the drill becomes diameter - "
+      "drillDeltaMm (not below minDrillMm), which in the SES is the padstack name <prefix>_<diameter>:<drill>_um; "
+      "the padstack is added to the library when it is missing; (2) the track segments of trackDanglingTypes and "
+      "the vias of viaDanglingTypes are removed. An item is found by net and position within matchToleranceMm; a "
+      "track segment also by the length in its description. KiCad's import replaces the drill of the padstack "
+      "named like the board's default via by the net class drill; see substitutedDrillStepUm. The SES comes from "
+      "sesPath or from the routed output of jobId; the result goes to outputPath. Zones must be refilled in KiCad "
+      "after importing it.",
+      schema({{"sesPath", prop("string", "Path of the SES to repair.")},
+              {"jobId", prop("string", "Use the routed output of this job instead of sesPath.")},
+              {"drcPath", prop("string", "Path of the KiCad DRC JSON (kicad-cli pcb drc --format json).")},
+              {"drcContent", prop("string", "The DRC JSON text, instead of drcPath.")},
+              {"outputPath", prop("string", "Where to write the repaired SES.")},
+              {"drillDeltaMm", prop("number", "New drill = via diameter minus this, in mm (default 0.30).")},
+              {"minDrillMm", prop("number", "Smallest drill allowed, in mm (default 0.2).")},
+              {"annularTypes", stringArrayProp("DRC types of the vias to retune (default annular_width).")},
+              {"trackDanglingTypes", stringArrayProp("DRC types of the track segments to remove (default track_dangling).")},
+              {"viaDanglingTypes", stringArrayProp("DRC types of the vias to remove (default via_dangling).")},
+              {"matchToleranceMm", prop("number", "Position tolerance, in mm (default 0.05).")},
+              {"lengthToleranceMm", prop("number", "Length tolerance for dangling tracks, in mm (default 0.01); negative: ignore the length.")},
+              {"addPadstacks", prop("boolean", "Add a missing padstack to the library (default true).")},
+              {"substitutedDrillStepUm", prop("number", "A via the DRC flags although its padstack already has the wanted drill "
+                                                        "(KiCad replaced it by the net class drill, as it does for 600:300 on a "
+                                                        "power net) gets this much less drill, in um (default 1; 0: leave it).")},
+              {"ignoredWireTypes", stringArrayProp("SES wires with these (type ...) are locked tracks that KiCad does not import "
+                                                   "and are never touched (default protect, fix).")}},
+             {"outputPath"}),
+      schema({{"annular", prop("object", "violations, retuned, alreadyOk, notFixable, unmatched.")},
+              {"dangling", prop("object", "tracksRemoved, viasRemoved, ambiguous, unmatched.")},
+              {"padstacksAdded", prop("array", "Padstack names added to the library.")},
+              {"warnings", prop("array", "Points to look at.")},
+              {"outputPath", prop("string", "The file written.")}})));
   // Every tool that reads a design takes router settings for that call.
   Json withSettings = Json::array();
   for (Json t : tools.items()) {
@@ -1338,6 +1449,76 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     minConnections = arg(args, "minConnections").isNumber() ? static_cast<int>(arg(args, "minConnections").asNumber())
                                                             : autorouter.zonedMinConnections.value_or(16);
   };
+  if (name == "release_nets") {
+    std::string bytes;
+    std::string designName;
+    std::vector<std::string> unusedSettings;
+    readDesign(bytes, designName, unusedSettings);
+    const std::string outputPath = argString(args, "outputPath");
+    if (outputPath.empty()) throw std::runtime_error("outputPath is required");
+    ReleaseNetsOptions options = releaseNetsOptions(args);
+    std::optional<std::string> reference;
+    if (std::string path = argString(args, "protectedFilePath"); !path.empty()) {
+      reference = readFile(path);
+    } else if (arg(args, "protectedFileContent").isString()) {
+      reference = arg(args, "protectedFileContent").asString();
+    }
+    ReleaseNetsResult released = releaseNets(bytes, reference, options);
+    writeFile(outputPath, released.dsn);
+    if (std::string listPath = argString(args, "releasedItemsPath"); !listPath.empty()) {
+      writeFile(listPath, released.releasedItems.dump());
+    }
+    Json result = released.report;
+    result.set("design", designName);
+    result.set("input_revision", boardRevision(bytes));
+    result.set("board_revision", boardRevision(released.dsn));
+    result.set("outputPath", outputPath);
+    result.set("outputBytes", released.dsn.size());
+    return result;
+  }
+  if (name == "pair_route_ratio") {
+    std::vector<PairSpec> pairs = pairSpecs(args);
+    PairRatioOptions options = pairRatioOptions(args);
+    core::RoutingJob routingJob;
+    std::string designName;
+    std::string revision;
+    if (std::optional<Json> stale = loadDesign(routingJob, designName, revision)) return *stale;
+    Json result = pairRouteRatio(*routingJob.board, pairs, options);
+    result.set("design", designName);
+    Json warnings = Json::array();
+    if (!result["missingPads"].items().empty()) {
+      warnings.push(std::to_string(result["missingPads"].items().size()) + " pad(s) are not in the design: see missingPads.");
+    }
+    return envelope(warnings.items().empty() ? "OK" : "NEEDS_ATTENTION", revision, warnings, Json::array(), Json::array(), result);
+  }
+  if (name == "repair_ses") {
+    const std::string outputPath = argString(args, "outputPath");
+    if (outputPath.empty()) throw std::runtime_error("outputPath is required");
+    std::string ses;
+    if (std::string path = argString(args, "sesPath"); !path.empty()) {
+      ses = readFile(path);
+    } else if (std::shared_ptr<McpJob> job = findJob(argString(args, "jobId")); job != nullptr) {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      ses = job->outputSes;
+      if (ses.empty()) throw std::runtime_error("job " + job->id + " has no output yet (state " + job->state + ")");
+    } else {
+      throw std::runtime_error("sesPath, or jobId of a job with a routed output, is required");
+    }
+    Json drc;
+    if (std::string path = argString(args, "drcPath"); !path.empty()) {
+      drc = Json::parse(readFile(path));
+    } else if (arg(args, "drcContent").isString()) {
+      drc = Json::parse(arg(args, "drcContent").asString());
+    } else {
+      throw std::runtime_error("drcPath (KiCad DRC JSON) or drcContent is required");
+    }
+    RepairSesResult repaired = repairSes(ses, drc, repairSesOptions(args));
+    writeFile(outputPath, repaired.ses);
+    Json result = repaired.report;
+    result.set("outputPath", outputPath);
+    result.set("outputBytes", repaired.ses.size());
+    return result;
+  }
   if (name == "list_router_settings") {
     settings::RouterSettings defaults = settings::sources::DefaultSettings::getSettings();
     std::vector<settings::SettingEntry> base = settings::listSettings(defaults);
@@ -1587,6 +1768,45 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
         if (net.isString()) options.priorityNets.push_back(net.asString());
       }
     }
+    // Memory of the zone: priority nets closed in earlier runs go after the given ones, so a net that
+    // arrived once keeps its place in the queue.
+    const bool remember = !arg(args, "rememberClosedNets").isBool() || arg(args, "rememberClosedNets").asBool();
+    const bool forget = arg(args, "forgetClosedNets").isBool() && arg(args, "forgetClosedNets").asBool();
+    std::string memoryPath = argString(args, "filePath");
+    if (!memoryPath.empty()) memoryPath += ".zone-memory.json";
+    const std::string zoneKey = std::to_string(zoneId);
+    const std::string memoryKey = (memoryPath.empty() ? "design:" + designName : memoryPath) + "#" + zoneKey;
+    std::vector<std::string> remembered;
+    std::vector<std::string> memoryWarnings;
+    if (remember || forget) {
+      std::lock_guard<std::mutex> lock(zoneMemoryMutex_);
+      auto it = zoneMemory_.find(memoryKey);
+      if (it != zoneMemory_.end()) {
+        remembered = it->second;
+      } else if (!memoryPath.empty() && std::filesystem::exists(memoryPath)) {
+        try {
+          Json file = Json::parse(readFile(memoryPath));
+          if (const Json* zones = file.find("zones"); zones != nullptr && zones->isObject()) {
+            if (const Json* nets = zones->find(zoneKey); nets != nullptr && nets->isArray()) {
+              for (const Json& net : nets->items()) {
+                if (net.isString()) remembered.push_back(net.asString());
+              }
+            }
+          }
+        } catch (const std::exception& e) {
+          memoryWarnings.push_back(std::string("zone memory not read: ") + e.what());
+        }
+      }
+      if (forget) remembered.clear();
+    }
+    const std::vector<std::string> givenNets = options.priorityNets;
+    if (remember) {
+      for (const std::string& net : remembered) {
+        if (std::find(options.priorityNets.begin(), options.priorityNets.end(), net) == options.priorityNets.end()) {
+          options.priorityNets.push_back(net);
+        }
+      }
+    }
     if (arg(args, "timeoutSeconds").isNumber() || options.secondsPerPart <= 0) {
       double timeout = arg(args, "timeoutSeconds").isNumber() ? arg(args, "timeoutSeconds").asNumber() : 600.0;
       routingJob.timeoutAt =
@@ -1656,6 +1876,57 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       result.set("unplaced", unplaced);
     }
     result.set("priorityOpen", placed.priorityOpen);
+    {
+      // Priority nets in the order used, and the memory after this run: every priority net left with
+      // no open connection is remembered for the next run of the zone (not after a timeout).
+      std::set<std::string> openNets;
+      for (const auto& o : placed.open) openNets.insert(o.net);
+      Json used = Json::array();
+      for (const auto& net : options.priorityNets) used.push(Json(net));
+      result.set("priorityNetsUsed", used);
+      Json added = Json::array();
+      if (remember && !placed.timedOut) {
+        for (const auto& net : options.priorityNets) {
+          if (openNets.count(net) == 0 && std::find(remembered.begin(), remembered.end(), net) == remembered.end()) {
+            remembered.push_back(net);
+            added.push(Json(net));
+          }
+        }
+      }
+      if (remember || forget) {
+        std::lock_guard<std::mutex> lock(zoneMemoryMutex_);
+        zoneMemory_[memoryKey] = remembered;
+        if (!memoryPath.empty()) {
+          try {
+            Json file = Json::object({{"format", "freerouting-zone-memory/1"}, {"zones", Json::object()}});
+            if (std::filesystem::exists(memoryPath)) {
+              Json old = Json::parse(readFile(memoryPath));
+              if (const Json* zones = old.find("zones"); zones != nullptr && zones->isObject()) {
+                file.set("zones", *zones);
+              }
+            }
+            Json nets = Json::array();
+            for (const auto& net : remembered) nets.push(Json(net));
+            Json zones = file["zones"];
+            zones.set(zoneKey, nets);
+            file.set("zones", zones);
+            writeFile(memoryPath, file.dump());
+            result.set("zoneMemoryPath", memoryPath);
+          } catch (const std::exception& e) {
+            memoryWarnings.push_back(std::string("zone memory not written: ") + e.what());
+          }
+        }
+      }
+      Json rememberedJson = Json::array();
+      for (const auto& net : remembered) rememberedJson.push(Json(net));
+      result.set("rememberedNets", rememberedJson);
+      result.set("newlyRemembered", added);
+      Json reopened = Json::array();
+      for (const auto& net : remembered) {
+        if (openNets.count(net) > 0) reopened.push(Json(net));
+      }
+      result.set("rememberedButOpen", reopened);
+    }
     // ---- for the controller: where it went wrong, and what to change in the next run ----
     {
       std::map<std::string, int> byNet;
@@ -1732,6 +2003,7 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       result.set("model", model);
     }
     Json warnings = Json::array();
+    for (const auto& w : memoryWarnings) warnings.push(Json(w));
     Json violations = Json::array();
     Json next = Json::array();
     int unroutedParts = 0;
