@@ -50,6 +50,10 @@ class McpServer {
   /// For get_system_environment: the command line and the memory allocator of the executable.
   void setRuntimeInfo(std::string commandLine, std::string allocator);
 
+  /// Router settings of the server's command line (--router.<path>=<value>): the base of every job
+  /// and design tool, below the settings of the call. Throws std::invalid_argument on a bad one.
+  void setBaseSettings(std::vector<std::string> settingsArgs);
+
  private:
   Json handleInitialize(const Json& params);
   Json handleToolsList();
@@ -75,6 +79,7 @@ class McpServer {
   std::map<std::string, std::shared_ptr<McpToolTask>> toolTasks_;  // async tool calls (get_tool_task)
   std::string clientInfo_;
   std::string commandLine_;
+  std::vector<std::string> baseSettingsArgs_;
   std::string allocator_;
   std::chrono::system_clock::time_point startedAt_ = std::chrono::system_clock::now();
 

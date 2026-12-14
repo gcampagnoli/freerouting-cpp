@@ -15,6 +15,7 @@
 #include "freerouting/board/state/Communication.hpp"
 #include "freerouting/core/RoutingJob.hpp"
 #include "freerouting/core/StoppableThread.hpp"
+#include "freerouting/core/TimeoutWatch.hpp"
 #include "freerouting/core/library/BoardLibrary.hpp"
 #include "freerouting/core/library/Padstack.hpp"
 #include "freerouting/drc/NetIncompletes.hpp"
@@ -627,6 +628,7 @@ void runZoneTask(const core::RoutingJob& parent, ZoneTask& task) {
     zoneJob.routerSettings = task.settings;
     zoneJob.timeoutAt = parent.timeoutAt;  // own stop state: an autorouter stops its thread when done
     zoneJob.state = core::RoutingJobState::RUNNING;
+    core::TimeoutWatch watch(zoneJob);
     pipeline::BatchAutorouter autorouter(zoneJob);
     autorouter.runBatchLoop();
     task.board->finishAutoroute();
@@ -1150,6 +1152,7 @@ int routeOnce(const core::RoutingJob& parent, const std::shared_ptr<RoutingBoard
   zoneJob.routerSettings = routerSettings;
   zoneJob.timeoutAt = until.has_value() ? until : parent.timeoutAt;
   zoneJob.state = core::RoutingJobState::RUNNING;
+  core::TimeoutWatch watch(zoneJob);
   pipeline::BatchAutorouter autorouter(zoneJob);
   autorouter.runBatchLoop();
   return openConnections(*board, firstNewNet, board->rules->nets.maxNetNumber());

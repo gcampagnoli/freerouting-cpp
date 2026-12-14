@@ -110,7 +110,9 @@ const std::map<std::string, std::string>& descriptions() {
       {"strict_drc", "C++: every routed connection is checked by the DRC and undone when it adds a violation "
                      "(slower)."},
       {"fix_kicad_footprints", "Give netless pads of KiCad footprints the net of the pad they overlap."},
-      {"job_timeout", "Wall-clock budget of the whole job (fanout, autorouter, optimizer), HH:MM:SS."},
+      {"job_timeout", "Wall-clock budget of the whole job (fanout, autorouter, optimizer), HH:MM:SS; at the "
+                      "end the job is TIMED_OUT and keeps the board it has. With timeoutSeconds / "
+                      "jobTimeoutString the earlier one applies."},
       {"validation_warnings", "Validation warnings to report (comma separated)."},
       {"trace_pull_tight_accuracy", "Accuracy of pulling traces tight (board units); smaller = tighter, slower."},
       {"allowed_via_types", "Vias are allowed; false routes each net on its layers without vias."},

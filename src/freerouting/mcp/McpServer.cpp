@@ -13,6 +13,7 @@
 #include "freerouting/io/specctra/SesWriter.hpp"
 #include "freerouting/logger/FRLogger.hpp"
 #include "freerouting/settings/RouterSettings.hpp"
+#include "freerouting/core/TimeoutWatch.hpp"
 #include "freerouting/settings/SettingsCatalog.hpp"
 #include "freerouting/settings/SettingsMerger.hpp"
 #include "freerouting/settings/sources/DefaultSettings.hpp"
@@ -31,6 +32,7 @@
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -198,6 +200,18 @@ std::optional<int> parseTimeout(const std::string& text) {
 
 /// Settings of update_job_settings / autoroute_board (Java names, plus router paths) as CLI
 /// arguments; the keys it does not know go to ignored.
+/// A leaf setting directly below "router." (list_router_settings group "board").
+bool routerLevelSetting(const std::string& key) {
+  static const std::set<std::string> names = []() {
+    std::set<std::string> out;
+    for (const settings::SettingEntry& entry : settings::listSettings(settings::RouterSettings())) {
+      if (entry.path.find('.') == std::string::npos) out.insert(entry.path);
+    }
+    return out;
+  }();
+  return names.count(key) > 0;
+}
+
 void translateSettings(const Json& settings, std::vector<std::string>& args, std::optional<int>& timeout,
                        std::vector<std::string>& ignored) {
   for (const auto& [key, value] : settings.members()) {
@@ -219,6 +233,9 @@ void translateSettings(const Json& settings, std::vector<std::string>& args, std
       args.push_back("--router." + path + "=" + valueText(value));
     } else if (value.isObject() && (key == "autorouter" || key == "optimizer" || key == "fanout")) {
       flattenRouter(value, key, args);
+    } else if (routerLevelSetting(key)) {
+      // A setting directly below "router." (job_timeout, max_threads, plane_nets...).
+      args.push_back("--router." + key + "=" + valueText(value));
     } else {
       ignored.push_back(key);
     }
@@ -825,6 +842,16 @@ McpServer::~McpServer() {
   Log::removeSink(logSinkId_);
 }
 
+void McpServer::setBaseSettings(std::vector<std::string> settingsArgs) {
+  try {
+    validateSettings(settingsArgs);
+  } catch (const std::exception& e) {
+    throw std::invalid_argument(std::string("bad router setting on the command line: ") + e.what());
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  baseSettingsArgs_ = std::move(settingsArgs);
+}
+
 void McpServer::setRuntimeInfo(std::string commandLine, std::string allocator) {
   std::lock_guard<std::mutex> lock(mutex_);
   commandLine_ = std::move(commandLine);
@@ -1112,10 +1139,15 @@ void McpServer::startJob(const std::shared_ptr<McpJob>& job) {
       }
       if (job->cancelRequested) routingJob->thread->requestStop();
       routingJob->state = core::RoutingJobState::RUNNING;
-      std::unique_ptr<autoroute::pipeline::RoutingPipeline> pipeline =
-          autoroute::pipeline::RoutingPipeline::createForHeadless(*routingJob);
-      pipeline->run();
-      routingJob->state = core::RoutingJobState::COMPLETED;
+      bool timedOut = false;
+      {
+        core::TimeoutWatch watch(*routingJob);  // job timeout (timeoutSeconds, jobTimeoutString, job_timeout)
+        std::unique_ptr<autoroute::pipeline::RoutingPipeline> pipeline =
+            autoroute::pipeline::RoutingPipeline::createForHeadless(*routingJob);
+        pipeline->run();
+        timedOut = watch.fired();
+      }
+      routingJob->state = timedOut ? core::RoutingJobState::TIMED_OUT : core::RoutingJobState::COMPLETED;
       std::ostringstream ses;
       std::string sessionName = routingJob->name;
       io::specctra::SesWriter::write(*routingJob->board, ses, sessionName);
@@ -1230,11 +1262,17 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
       bytes = job->inputBytes;
       designName = job->inputName;
       settingsArgs = job->settingsArgs;
-    } else if (arg(args, "fileContent").isString()) {
-      bytes = arg(args, "fileContent").asString();
-    } else if (std::string path = argString(args, "filePath"); !path.empty()) {
-      bytes = readFile(path);
-      designName = std::filesystem::path(path).filename().string();
+    } else {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        settingsArgs = baseSettingsArgs_;
+      }
+      if (arg(args, "fileContent").isString()) {
+        bytes = arg(args, "fileContent").asString();
+      } else if (std::string path = argString(args, "filePath"); !path.empty()) {
+        bytes = readFile(path);
+        designName = std::filesystem::path(path).filename().string();
+      }
     }
     if (bytes.empty()) throw std::runtime_error("filePath, fileContent or jobId (with an input) is required");
     // Settings of this call, after the job's (later arguments win).
@@ -2005,6 +2043,10 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     job->sessionId = sessionId;
     job->name = argString(args, "name");
     job->createdAt = Clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job->settingsArgs = baseSettingsArgs_;
+    }
     if (std::optional<std::string> bad = addJobSettings(*job)) return restError(400, *bad);
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -2187,6 +2229,10 @@ Json McpServer::callTool(const std::string& name, const Json& args, bool& isErro
     job->inputBytes = std::move(bytes);
     job->inputName = designName;
     job->state = "READY_TO_START";
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job->settingsArgs = baseSettingsArgs_;
+    }
     std::vector<std::string> ignored;
     if (const Json& rs = arg(args, "routerSettings"); rs.isObject()) {
       translateSettings(rs, job->settingsArgs, job->timeoutSeconds, ignored);

@@ -188,8 +188,17 @@ Every router setting can be given per call, on top of the defaults and the DSN:
 
 The value is a dotted path or a nested object, e.g. `{"autorouter.max_passes": 30,
 "autorouter.prefer_inner_planes": true}`. An unknown setting or a bad value is an error.
+Settings directly below `router.` may be written without a dot, e.g. `{"job_timeout": "01:00:00"}`.
 `list_router_settings` lists all of them, with type, default and meaning. With a design, it also
 shows the value that applies to it. On the CLI the same paths are `--router.<path>=<value>`.
+
+`--router.<path>=<value>` arguments of `freerouting_mcp` itself are the base of every job and
+design tool: `defaults < DSN < server command line < job and call settings`.
+
+The job timeout is enforced, as in the Java job scheduler: at the earlier of `timeoutSeconds` /
+`jobTimeoutString` and `job_timeout`, the job becomes `TIMED_OUT`. Its fanout, autorouter and
+optimizer stop at their next check and keep the board they have. The stop can take some seconds
+after the deadline. `autoroute_board` keeps its default of 300 s.
 
 ### Revisions, answer envelope and coordinates (C++ only)
 

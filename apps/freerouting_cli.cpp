@@ -10,6 +10,7 @@
 #include "freerouting/board/facade/RoutingBoard.hpp"
 #include "freerouting/core/HeadlessSession.hpp"
 #include "freerouting/core/RoutingJob.hpp"
+#include "freerouting/core/TimeoutWatch.hpp"
 #include "freerouting/io/specctra/SesWriter.hpp"
 #include "freerouting/logger/FRLogger.hpp"
 
@@ -127,9 +128,12 @@ int main(int argc, char** argv) {
     }
 
     job.state = core::RoutingJobState::RUNNING;
-    std::unique_ptr<autoroute::pipeline::RoutingPipeline> pipeline =
-        autoroute::pipeline::RoutingPipeline::createForHeadless(job);
-    pipeline->run();
+    {
+      core::TimeoutWatch watch(job);  // router.job_timeout
+      std::unique_ptr<autoroute::pipeline::RoutingPipeline> pipeline =
+          autoroute::pipeline::RoutingPipeline::createForHeadless(job);
+      pipeline->run();
+    }
     job.state = core::RoutingJobState::COMPLETED;
 
     std::ofstream out(outputPath, std::ios::binary);
