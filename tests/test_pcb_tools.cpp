@@ -5,8 +5,10 @@
 #include "freerouting/core/HeadlessSession.hpp"
 #include "freerouting/core/RoutingJob.hpp"
 #include "freerouting/mcp/Json.hpp"
+#include "freerouting/mcp/McpServer.hpp"
 #include "freerouting/mcp/PcbTools.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -272,6 +274,49 @@ BOOST_AUTO_TEST_CASE(options_come_from_the_json_arguments) {
   BOOST_CHECK(pairs[0].lengthP.has_value());
   BOOST_CHECK(!pairs[0].lengthN.has_value());
   BOOST_CHECK_THROW(pairSpecs(Json::parse("{\"pairs\": [{\"name\": \"p\", \"padsP\": [\"A.1\"]}]}")), std::runtime_error);
+}
+
+// The schemas list the design inputs as required, so that clients and models that take a schema
+// literally send them; the handlers still take fileContent or jobId in their place.
+BOOST_AUTO_TEST_CASE(schemas_list_the_design_inputs_as_required) {
+  McpServer server;
+  Json response = server.handle(Json::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"));
+  std::map<std::string, std::vector<std::string>> required;
+  for (const Json& tool : response["result"]["tools"].items()) {
+    const std::string name = tool["name"].asString();
+    if (name != "release_nets" && name != "pair_route_ratio" && name != "repair_ses") continue;
+    const Json* list = tool["inputSchema"].find("required");
+    BOOST_REQUIRE_MESSAGE(list != nullptr, name << " has no required list");
+    for (const Json& key : list->items()) required[name].push_back(key.asString());
+  }
+  BOOST_REQUIRE_EQUAL(required.size(), 3u);
+  auto listed = [&](const std::string& tool, const std::string& key) {
+    const std::vector<std::string>& keys = required[tool];
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+  };
+  BOOST_CHECK(listed("release_nets", "filePath"));
+  BOOST_CHECK(listed("release_nets", "netPrefixes"));
+  BOOST_CHECK(listed("release_nets", "outputPath"));
+  BOOST_CHECK(listed("pair_route_ratio", "filePath"));
+  BOOST_CHECK(listed("pair_route_ratio", "pairs"));
+  BOOST_CHECK(listed("repair_ses", "sesPath"));
+  BOOST_CHECK(listed("repair_ses", "drcPath"));
+  BOOST_CHECK(listed("repair_ses", "outputPath"));
+
+  // The server does not enforce the list: the design can still come as text.
+  const std::string out = (std::filesystem::temp_directory_path() / "pcb_tools_schema_test.dsn").string();
+  Json call = Json::object(
+      {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+       {"params", Json::object({{"name", "release_nets"},
+                                {"arguments", Json::object({{"fileContent", std::string(kDsn)},
+                                                            {"netPrefixes", Json::array({Json("ADC5_")})},
+                                                            {"outputPath", out}})}})}});
+  Json answer = server.handle(call);
+  const Json* isError = answer["result"].find("isError");
+  BOOST_CHECK(isError == nullptr || !isError->asBool());
+  BOOST_CHECK_GT(answer["result"]["structuredContent"]["released"]["nets"].asNumber(), 0.0);
+  std::filesystem::remove(out);
+  server.shutdown(true);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

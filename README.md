@@ -384,7 +384,9 @@ and the zone island check of the DRC report.
 Three tools that came out of closing the routing of a real board with KiCad's Python API. They work
 on Specctra DSN / SES text and on the KiCad DRC JSON, never on a KiCad board file: locking the
 tracks of a `.kicad_pcb` and refilling its zones stay with KiCad. Everything that the scripts had in
-the code is an argument, with the old value as the default. Paths are on the machine of the server.
+the code is an argument, with the old value as the default. Paths are on the machine of the server. The schemas list `filePath` (`sesPath` and `drcPath` for
+`repair_ses`) as required, so that clients and models that take a schema literally always send it;
+the server still accepts `fileContent` or `jobId` (`drcContent` for the DRC) in its place.
 
 | Tool | What it does |
 |---|---|

@@ -844,7 +844,7 @@ Json toolList() {
       "result goes to outputPath; the design itself comes from filePath, fileContent or jobId. It does not touch "
       "any KiCad board: the tracks of the .kicad_pcb that the SES is imported into must be locked by KiCad, and "
       "releasedItemsPath writes the released items (KiCad mm, y down) for that.",
-      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design (required here; the server also takes fileContent or jobId in its place).")},
               {"fileContent", prop("string", "DSN design text (instead of filePath).")},
               {"jobId", prop("string", "Use the input of this job instead.")},
               {"outputPath", prop("string", "Where to write the new DSN.")},
@@ -859,7 +859,7 @@ Json toolList() {
               {"layerTypes", prop("object", "New type by layer name, e.g. {\"GND_PLANE1\": \"power\"}.")},
               {"topNets", prop("integer", "Nets listed in the report by number of released items (default 12).")},
               {"releasedItemsPath", prop("string", "Write the released items here as JSON.")}},
-             {"netPrefixes", "outputPath"}),
+             {"filePath", "netPrefixes", "outputPath"}),
       schema({{"released", prop("object", "wires, vias, nets, topNets.")},
               {"locked", prop("object", "wires, vias, protectedKept.")},
               {"layerTypesChanged", prop("array", "{layer, from, to}.")},
@@ -875,7 +875,7 @@ Json toolList() {
       "N, route / straight ratio (a straight line shorter than minDistanceMm counts as minDistanceMm) and skew. "
       "Each pair is {name, padsP: [\"REF.PIN\", \"REF.PIN\"], padsN: [...], lengthP?, lengthN?}. A pad that does "
       "not exist is reported, not an error. Positions are KiCad mm (y down).",
-      schema({{"filePath", prop("string", "Path of the Specctra DSN design.")},
+      schema({{"filePath", prop("string", "Path of the Specctra DSN design (required here; the server also takes fileContent or jobId in its place).")},
               {"fileContent", prop("string", "DSN design text (instead of filePath).")},
               {"jobId", prop("string", "Use the input and settings of this job instead.")},
               {"pairs", Json::object({{"type", "array"},
@@ -888,7 +888,7 @@ Json toolList() {
               {"table", prop("boolean", "Also return a text table (default false).")},
               {"nameWidth", prop("integer", "Width of the name column of the table (default 22).")},
               {"expectedRevision", expectedRevisionProp()}},
-             {"pairs"}),
+             {"filePath", "pairs"}),
       withEnvelope(schema({{"pairs", prop("array", "One entry per pair.")},
                            {"missingPads", prop("array", "Pad names that are not in the design.")},
                            {"table", prop("string", "Text table (with table: true).")}}))));
@@ -903,9 +903,9 @@ Json toolList() {
       "named like the board's default via by the net class drill; see substitutedDrillStepUm. The SES comes from "
       "sesPath or from the routed output of jobId; the result goes to outputPath. Zones must be refilled in KiCad "
       "after importing it.",
-      schema({{"sesPath", prop("string", "Path of the SES to repair.")},
+      schema({{"sesPath", prop("string", "Path of the SES to repair (required here; the server also takes the routed output of jobId in its place).")},
               {"jobId", prop("string", "Use the routed output of this job instead of sesPath.")},
-              {"drcPath", prop("string", "Path of the KiCad DRC JSON (kicad-cli pcb drc --format json).")},
+              {"drcPath", prop("string", "Path of the KiCad DRC JSON, kicad-cli pcb drc --format json (required here; the server also takes drcContent in its place).")},
               {"drcContent", prop("string", "The DRC JSON text, instead of drcPath.")},
               {"outputPath", prop("string", "Where to write the repaired SES.")},
               {"drillDeltaMm", prop("number", "New drill = via diameter minus this, in mm (default 0.30).")},
@@ -921,7 +921,7 @@ Json toolList() {
                                                         "power net) gets this much less drill, in um (default 1; 0: leave it).")},
               {"ignoredWireTypes", stringArrayProp("SES wires with these (type ...) are locked tracks that KiCad does not import "
                                                    "and are never touched (default protect, fix).")}},
-             {"outputPath"}),
+             {"sesPath", "drcPath", "outputPath"}),
       schema({{"annular", prop("object", "violations, retuned, alreadyOk, notFixable, unmatched.")},
               {"dangling", prop("object", "tracksRemoved, viasRemoved, ambiguous, unmatched.")},
               {"padstacksAdded", prop("array", "Padstack names added to the library.")},
