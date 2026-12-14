@@ -248,7 +248,11 @@ void validateSettings(const std::vector<std::string>& args) {
   for (const std::string& a : args) {
     size_t eq = a.find('=');
     if (a.rfind("--router.", 0) != 0 || eq == std::string::npos) continue;
-    settings::sources::CliSettings::setFieldValue(probe, a.substr(9, eq - 9), a.substr(eq + 1));
+    try {
+      settings::sources::CliSettings::applyRouterSettingOrThrow(probe, a.substr(2, eq - 2), a.substr(eq + 1));
+    } catch (const std::exception& e) {
+      throw std::invalid_argument(a.substr(0, eq) + ": " + e.what());
+    }
   }
 }
 
@@ -842,14 +846,20 @@ McpServer::~McpServer() {
   Log::removeSink(logSinkId_);
 }
 
-void McpServer::setBaseSettings(std::vector<std::string> settingsArgs) {
-  try {
-    validateSettings(settingsArgs);
-  } catch (const std::exception& e) {
-    throw std::invalid_argument(std::string("bad router setting on the command line: ") + e.what());
+size_t McpServer::setBaseSettings(const std::vector<std::string>& settingsArgs) {
+  // Like the command line of Freerouting: a bad setting is logged and skipped, the server starts.
+  std::vector<std::string> kept;
+  for (const std::string& a : settingsArgs) {
+    try {
+      validateSettings({a});
+      kept.push_back(a);
+    } catch (const std::exception& e) {
+      Log::warn(std::string("Router setting of the command line ignored: ") + e.what());
+    }
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  baseSettingsArgs_ = std::move(settingsArgs);
+  baseSettingsArgs_ = std::move(kept);
+  return baseSettingsArgs_.size();
 }
 
 void McpServer::setRuntimeInfo(std::string commandLine, std::string allocator) {

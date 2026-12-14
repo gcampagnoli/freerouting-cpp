@@ -631,6 +631,17 @@ RouterSettings CliSettings::parseArguments(const std::vector<std::string>& args)
 
 void CliSettings::applyRouterSetting(RouterSettings& settings, const std::string& propertyName, std::string value) {
   try {
+    value = applyRouterSettingOrThrow(settings, propertyName, value);
+    parsedArguments_[propertyName] = value;
+    logger::debug("Applied CLI router setting: " + propertyName + " = " + value);
+  } catch (const std::exception& e) {
+    logger::warn("Failed to apply CLI router setting: " + propertyName + ": " + e.what());
+  }
+}
+
+std::string CliSettings::applyRouterSettingOrThrow(RouterSettings& settings, const std::string& propertyName,
+                                                   std::string value) {
+  {
     std::string fieldPath = propertyName.rfind("router.", 0) == 0 ? propertyName.substr(7) : propertyName;
     if (fieldPath == "scoring.version") {
       fieldPath = "routerScoring.version";
@@ -670,11 +681,8 @@ void CliSettings::applyRouterSetting(RouterSettings& settings, const std::string
       }
     }
     setFieldValue(settings, fieldPath, value);
-    parsedArguments_[propertyName] = value;
-    logger::debug("Applied CLI router setting: " + propertyName + " = " + value);
-  } catch (const std::exception& e) {
-    logger::warn("Failed to apply CLI router setting: " + propertyName + ": " + e.what());
   }
+  return value;
 }
 
 }  // namespace sources

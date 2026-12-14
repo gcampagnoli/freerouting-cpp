@@ -193,7 +193,9 @@ Settings directly below `router.` may be written without a dot, e.g. `{"job_time
 shows the value that applies to it. On the CLI the same paths are `--router.<path>=<value>`.
 
 `--router.<path>=<value>` arguments of `freerouting_mcp` itself are the base of every job and
-design tool: `defaults < DSN < server command line < job and call settings`.
+design tool: `defaults < DSN < server command line < job and call settings`. As on the CLI, a bad
+server argument is logged as a warning and skipped, and deprecated paths such as `--router.enabled` are
+mapped to their new path (`router.autorouter.enabled`).
 
 The job timeout is enforced, as in the Java job scheduler: at the earlier of `timeoutSeconds` /
 `jobTimeoutString` and `job_timeout`, the job becomes `TIMED_OUT`. Its fanout, autorouter and

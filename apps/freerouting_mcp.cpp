@@ -74,14 +74,10 @@ int main(int argc, char** argv) {
 #else
     server.setRuntimeInfo(commandLine, "system");
 #endif
-    try {
-      server.setBaseSettings(routerSettings);
-    } catch (const std::exception& e) {
-      Log::error(e.what());
-      return 2;
-    }
+    size_t kept = server.setBaseSettings(routerSettings);
     if (!routerSettings.empty()) {
-      Log::info("Router settings of the command line, the base of every job: " + std::to_string(routerSettings.size()) + ".");
+      Log::info("Router settings of the command line, the base of every job: " + std::to_string(kept) + " of " +
+                std::to_string(routerSettings.size()) + ".");
     }
     try {
       server.run(std::cin, protocolOut);

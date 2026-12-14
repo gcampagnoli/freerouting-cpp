@@ -51,8 +51,8 @@ class McpServer {
   void setRuntimeInfo(std::string commandLine, std::string allocator);
 
   /// Router settings of the server's command line (--router.<path>=<value>): the base of every job
-  /// and design tool, below the settings of the call. Throws std::invalid_argument on a bad one.
-  void setBaseSettings(std::vector<std::string> settingsArgs);
+  /// and design tool, below the settings of the call. A bad one is logged and skipped. Returns the number kept.
+  size_t setBaseSettings(const std::vector<std::string>& settingsArgs);
 
  private:
   Json handleInitialize(const Json& params);

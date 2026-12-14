@@ -85,6 +85,11 @@ class CliSettings : public SettingsSource {
   /// ReflectionUtil.setFieldValue(settings, path, value); throws std::invalid_argument on errors.
   static void setFieldValue(RouterSettings& settings, const std::string& propertyPath, const std::string& value);
 
+  /// Applies one router.<path> setting like the command line does (deprecated flat keys such as
+  /// router.enabled, version aliases); throws std::invalid_argument on errors. Returns the value applied.
+  static std::string applyRouterSettingOrThrow(RouterSettings& settings, const std::string& propertyName,
+                                               std::string value);
+
  private:
   RouterSettings parseArguments(const std::vector<std::string>& args);
   void applyRouterSetting(RouterSettings& settings, const std::string& propertyName, std::string value);
